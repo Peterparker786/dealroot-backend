@@ -299,7 +299,8 @@ async function sendOrderEmails(order) {
     )
     .join("");
 
-  const trackUrl = seoSiteUrl + "/account";
+  const trackUrl =
+    seoSiteUrl + "/track?order=" + encodeURIComponent(order.orderNumber || "");
 
   const summaryHtml = `
     <tr><td style="padding:6px 12px;font-size:13px;color:#666;">Item total</td><td style="padding:6px 12px;font-size:13px;color:#333;text-align:right;">${money((order.totalAmount || 0) - (order.deliveryFee || 0))}</td></tr>
@@ -4157,16 +4158,38 @@ app.get("/api/pincode/:code", async (req, res) => {
   }
 });
 
-// Public order tracking — no login needed. Look up by order number or email.
+// Public order tracking — no login needed. An Order ID must be paired with
+// the mobile number (or email) used at checkout, so a guessed Order ID alone
+// doesn't expose someone else's address. Email-only lookup stays supported
+// for customers who reach this from an old link.
 app.post("/api/orders/track", async (req, res) => {
   try {
     const orderId = String(req.body?.orderId || "").trim().toUpperCase();
     const email = String(req.body?.email || "").trim().toLowerCase();
+    const phone = String(req.body?.phone || "")
+      .replace(/\D/g, "")
+      .slice(-10);
 
     if (!orderId && !email) {
       return res.status(400).json({
         success: false,
-        message: "Please enter your order ID or email to track your order",
+        message:
+          "Please enter your Order ID along with the mobile number used at checkout",
+      });
+    }
+
+    if (orderId && !phone && !email) {
+      return res.status(400).json({
+        success: false,
+        message:
+          "Please enter the mobile number or email used at checkout along with your Order ID",
+      });
+    }
+
+    if (!orderId && phone) {
+      return res.status(400).json({
+        success: false,
+        message: "Please enter your Order ID along with your mobile number",
       });
     }
 
@@ -4174,10 +4197,19 @@ app.post("/api/orders/track", async (req, res) => {
 
     if (orderId) {
       const order = await Order.findOne({ orderNumber: orderId });
-      if (order) orders.push(order);
+      const orderPhone = String(order?.customer?.phone || "")
+        .replace(/\D/g, "")
+        .slice(-10);
+      const orderEmail = String(order?.customer?.email || "")
+        .trim()
+        .toLowerCase();
+      const phoneMatches = Boolean(phone) && orderPhone === phone;
+      const emailMatches = Boolean(email) && orderEmail === email;
+
+      if (order && (phoneMatches || emailMatches)) orders.push(order);
     }
 
-    if (email) {
+    if (email && !orderId) {
       const emailMatches = await Order.find({
         "customer.email": email,
       })
@@ -4210,7 +4242,9 @@ app.post("/api/orders/track", async (req, res) => {
     if (orders.length === 0) {
       return res.status(404).json({
         success: false,
-        message: "No order found. Please double-check your order ID or email.",
+        message: orderId
+          ? "No order found for that Order ID and mobile number/email. Please double-check both."
+          : "No order found. Please double-check your order ID or email.",
       });
     }
 
@@ -8273,7 +8307,11 @@ app.post("/api/payments/razorpay/webhook", async (req, res) => {
   }
 });
 
-app.post("/api/orders", requireUser, async (req, res) => {
+// Guest checkout: an order can be placed without logging in. When it is, an
+// account is created (or the existing one for that email is reused) and the
+// order is linked to it, so it shows up under "My Orders" after the customer
+// sets a password through Forgot password.
+app.post("/api/orders", optionalUser, async (req, res) => {
   const session = await mongoose.startSession();
 
   try {
@@ -8302,6 +8340,12 @@ app.post("/api/orders", requireUser, async (req, res) => {
       throw new Error("Please enter valid delivery details");
     }
 
+    if (!/^\S+@\S+\.\S+$/.test(cleanCustomer.email)) {
+      throw new Error(
+        "Please enter a valid email address so we can create your account and send order updates"
+      );
+    }
+
     if (!Array.isArray(items) || !items.length) {
       throw new Error("Your cart is empty");
     }
@@ -8313,6 +8357,39 @@ app.post("/api/orders", requireUser, async (req, res) => {
     }
 
     let couponRecord = null;
+
+    // Resolve the account this order belongs to. A logged-in customer already
+    // has one; a guest gets an account for their checkout email, or is linked
+    // to the existing account with that email. The auto-generated password is
+    // never shown or emailed — the customer sets their own via Forgot
+    // password, which is the only way in.
+    let buyerId = req.user?.userId || null;
+
+    if (!buyerId) {
+      let account = await User.findOne({ email: cleanCustomer.email });
+
+      if (!account) {
+        try {
+          account = await User.create({
+            name: cleanCustomer.name,
+            email: cleanCustomer.email,
+            phone: cleanCustomer.phone,
+            state: cleanCustomer.state,
+            address: cleanCustomer.address,
+            city: cleanCustomer.city,
+            pincode: cleanCustomer.pincode,
+            passwordHash: await bcrypt.hash(crypto.randomBytes(24).toString("hex"), 12),
+          });
+          account.referralCode = await generateReferralCode(account);
+          await account.save();
+        } catch (error) {
+          if (error?.code !== 11000) throw error;
+          account = await User.findOne({ email: cleanCustomer.email });
+        }
+      }
+
+      buyerId = account?._id || null;
+    }
 
     if (normalizedCoupon) {
       couponRecord = await Coupon.findOne({
@@ -8465,7 +8542,7 @@ app.post("/api/orders", requireUser, async (req, res) => {
         [
           {
             orderNumber: createOrderNumber(),
-            user: req.user?.userId || null,
+            user: buyerId,
             customer: cleanCustomer,
             items: orderItems,
             deliveryFee,
@@ -8488,9 +8565,9 @@ app.post("/api/orders", requireUser, async (req, res) => {
         console.error("Coupon usage increment failed:", error.message);
       }
 
-      if (req.user?.userId) {
+      if (buyerId) {
         await User.findByIdAndUpdate(
-          req.user.userId,
+          buyerId,
           { $set: cleanCustomer },
           { session, runValidators: true }
         );
@@ -8717,7 +8794,8 @@ async function sendOrderStatusEmail(order, customNote = "") {
   const label = orderStatusLabels[order.orderStatus] || order.orderStatus;
   const emoji = orderStatusEmojis[order.orderStatus] || "📦";
   const siteUrl = seoSiteUrl;
-  const trackUrl = siteUrl + "/account";
+  const trackUrl =
+    siteUrl + "/track?order=" + encodeURIComponent(order.orderNumber || "");
   const isReturnOrUndelivered =
     order.orderStatus === "returned" || order.orderStatus === "not_delivered";
   const noteToShow = String(
