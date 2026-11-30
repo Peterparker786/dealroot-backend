@@ -8316,11 +8316,7 @@ app.post("/api/payments/razorpay/webhook", async (req, res) => {
   }
 });
 
-// Guest checkout: an order can be placed without logging in. When it is, an
-// account is created (or the existing one for that email is reused) and the
-// order is linked to it, so it shows up under "My Orders" after the customer
-// sets a password through Forgot password.
-app.post("/api/orders", optionalUser, async (req, res) => {
+app.post("/api/orders", requireUser, async (req, res) => {
   const session = await mongoose.startSession();
 
   try {
@@ -8351,7 +8347,7 @@ app.post("/api/orders", optionalUser, async (req, res) => {
 
     if (!/^\S+@\S+\.\S+$/.test(cleanCustomer.email)) {
       throw new Error(
-        "Please enter a valid email address so we can create your account and send order updates"
+        "Please enter a valid email address so we can send order updates"
       );
     }
 
@@ -8366,39 +8362,6 @@ app.post("/api/orders", optionalUser, async (req, res) => {
     }
 
     let couponRecord = null;
-
-    // Resolve the account this order belongs to. A logged-in customer already
-    // has one; a guest gets an account for their checkout email, or is linked
-    // to the existing account with that email. The auto-generated password is
-    // never shown or emailed — the customer sets their own via Forgot
-    // password, which is the only way in.
-    let buyerId = req.user?.userId || null;
-
-    if (!buyerId) {
-      let account = await User.findOne({ email: cleanCustomer.email });
-
-      if (!account) {
-        try {
-          account = await User.create({
-            name: cleanCustomer.name,
-            email: cleanCustomer.email,
-            phone: cleanCustomer.phone,
-            state: cleanCustomer.state,
-            address: cleanCustomer.address,
-            city: cleanCustomer.city,
-            pincode: cleanCustomer.pincode,
-            passwordHash: await bcrypt.hash(crypto.randomBytes(24).toString("hex"), 12),
-          });
-          account.referralCode = await generateReferralCode(account);
-          await account.save();
-        } catch (error) {
-          if (error?.code !== 11000) throw error;
-          account = await User.findOne({ email: cleanCustomer.email });
-        }
-      }
-
-      buyerId = account?._id || null;
-    }
 
     if (normalizedCoupon) {
       couponRecord = await Coupon.findOne({
@@ -8551,7 +8514,7 @@ app.post("/api/orders", optionalUser, async (req, res) => {
         [
           {
             orderNumber: createOrderNumber(),
-            user: buyerId,
+            user: req.user?.userId || null,
             customer: cleanCustomer,
             items: orderItems,
             deliveryFee,
@@ -8574,9 +8537,9 @@ app.post("/api/orders", optionalUser, async (req, res) => {
         console.error("Coupon usage increment failed:", error.message);
       }
 
-      if (buyerId) {
+      if (req.user?.userId) {
         await User.findByIdAndUpdate(
-          buyerId,
+          req.user.userId,
           { $set: cleanCustomer },
           { session, runValidators: true }
         );
