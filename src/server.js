@@ -2136,10 +2136,9 @@ const validateDeliveryCustomer = (customer) => {
 const normaliseCouponCode = (couponCode) =>
   String(couponCode || "").trim().toUpperCase();
 
-// Cashback that needs no coupon: carts from ₹500 up earn 10% of the subtotal,
+// Cashback that needs no coupon: carts from ₹500 up earn 5% of the subtotal,
 // credited to the wallet after delivery exactly like coupon cashback.
 const AUTO_CASHBACK_MIN_SUBTOTAL = 500;
-const AUTO_CASHBACK_PERCENT = 10;
 
 // Personal-referral program: the code OWNER earns this share of every
 // delivered order's subtotal (excluding delivery/COD fee) as wallet cashback.
