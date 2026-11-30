@@ -8538,14 +8538,79 @@ app.get("/api/orders", requireAdmin, async (req, res) => {
       );
     }
 
-    const shapedOrders = orders.map((order) => ({
-      ...order,
-      customer: {
-        ...order.customer,
-        instagram:
-          order.customer?.instagram || instagramByUser.get(String(order.user)) || "",
-      },
-    }));
+    // Repeat orders shouldn't need the handle pasted again: fall back to the
+    // account matching the delivery email, and then to the handle saved on
+    // any earlier order from the same email/phone (covers guest orders too).
+    const emails = [
+      ...new Set(
+        orders
+          .map((order) => String(order.customer?.email || "").trim().toLowerCase())
+          .filter(Boolean)
+      ),
+    ];
+    const phones = [
+      ...new Set(
+        orders
+          .map((order) => String(order.customer?.phone || "").replace(/\D/g, ""))
+          .filter(Boolean)
+      ),
+    ];
+
+    const instagramByEmail = new Map();
+    if (emails.length > 0) {
+      const accounts = await User.find({ email: { $in: emails } })
+        .select("email instagram")
+        .lean();
+      accounts.forEach((account) => {
+        if (account.instagram) {
+          instagramByEmail.set(String(account.email || "").toLowerCase(), account.instagram);
+        }
+      });
+    }
+
+    const instagramByPhone = new Map();
+    if (emails.length > 0 || phones.length > 0) {
+      const conditions = [];
+      if (emails.length > 0) conditions.push({ "customer.email": { $in: emails } });
+      if (phones.length > 0) conditions.push({ "customer.phone": { $in: phones } });
+
+      const previousOrders = await Order.find({
+        $or: conditions,
+        "customer.instagram": { $nin: ["", null] },
+      })
+        .sort({ createdAt: -1 })
+        .select("customer.email customer.phone customer.instagram")
+        .lean();
+
+      previousOrders.forEach((previous) => {
+        const handle = previous.customer?.instagram;
+        if (!handle) return;
+
+        const email = String(previous.customer?.email || "").trim().toLowerCase();
+        const phone = String(previous.customer?.phone || "").replace(/\D/g, "");
+
+        if (email && !instagramByEmail.has(email)) instagramByEmail.set(email, handle);
+        if (phone && !instagramByPhone.has(phone)) instagramByPhone.set(phone, handle);
+      });
+    }
+
+    const shapedOrders = orders.map((order) => {
+      const email = String(order.customer?.email || "").trim().toLowerCase();
+      const phone = String(order.customer?.phone || "").replace(/\D/g, "");
+
+      return {
+        ...order,
+        customer: {
+          ...order.customer,
+          instagram:
+            order.customer?.instagram ||
+            instagramByUser.get(String(order.user)) ||
+            instagramByEmail.get(email) ||
+            instagramByPhone.get(phone) ||
+            "",
+        },
+      };
+    });
 
     res.json({
       success: true,
@@ -8580,8 +8645,21 @@ app.patch("/api/admin/orders/:id/instagram", requireAdmin, async (req, res) => {
     order.set("customer.instagram", instagram);
     await order.save();
 
-    if (order.user) {
-      await User.findByIdAndUpdate(order.user, { instagram }, { runValidators: true });
+    // Save it on the customer account too, even when this order wasn't linked
+    // to one (guest checkout) — matching by delivery email keeps the profile
+    // and every future order in sync.
+    let accountId = order.user;
+    if (!accountId && order.customer?.email) {
+      const account = await User.findOne({
+        email: String(order.customer.email).trim().toLowerCase(),
+      })
+        .select("_id")
+        .lean();
+      accountId = account?._id || null;
+    }
+
+    if (accountId) {
+      await User.findByIdAndUpdate(accountId, { instagram }, { runValidators: true });
     }
 
     res.json({
