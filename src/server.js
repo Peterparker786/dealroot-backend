@@ -1145,6 +1145,9 @@ const orderSchema = new mongoose.Schema(
       address: { type: String, required: true, trim: true },
       city: { type: String, required: true, trim: true },
       pincode: { type: String, required: true, trim: true },
+      // Instagram handle (no @, no URL) copied from the customer's profile so
+      // an order can be traced back to the right Instagram account.
+      instagram: { type: String, default: "", trim: true },
     },
     items: [
       {
@@ -1346,6 +1349,9 @@ const paymentSessionSchema = new mongoose.Schema(
       address: { type: String, required: true, trim: true },
       city: { type: String, required: true, trim: true },
       pincode: { type: String, required: true, trim: true },
+      // Instagram handle (no @, no URL) copied from the customer's profile so
+      // an order can be traced back to the right Instagram account.
+      instagram: { type: String, default: "", trim: true },
     },
     items: [
       {
@@ -1544,6 +1550,12 @@ const userSchema = new mongoose.Schema(
       default: null,
     },
     referredByCode: { type: String, default: "", trim: true, uppercase: true },
+
+    // Instagram handle (stored without @ and without the profile URL) so the
+    // customer can be found when an order/query comes in from Instagram.
+    // The customer can add it from their profile, and the admin can paste it
+    // in from the admin panel when they don't.
+    instagram: { type: String, default: "", trim: true },
   },
   { timestamps: true }
 );
@@ -1900,7 +1912,25 @@ city: user.city,
   walletBalance: user.walletBalance || 0,
   referralCode: user.referralCode || "",
   referredByCode: user.referredByCode || "",
+  instagram: user.instagram || "",
 });
+
+// Instagram is stored as a plain handle (no @, no URL) so the storefront and
+// the admin panel can always build https://instagram.com/<handle> from it.
+// Accepts "@name", "name" or a full profile URL pasted from the app.
+const normalizeInstagram = (value) => {
+  let raw = String(value || "").trim();
+  if (!raw) return "";
+
+  raw = raw.replace(/^(https?:\/\/)?(www\.)?instagram\.com\//i, "");
+  raw = raw.split(/[?#]/)[0];
+  raw = raw.replace(/^@+/, "").replace(/\/+$/, "").trim();
+
+  return raw.slice(0, 60);
+};
+
+const isValidInstagramHandle = (handle) =>
+  !handle || /^[a-zA-Z0-9._]{1,30}$/.test(handle);
 
 const requireAdmin = (req, res, next) => {
   const token = readBearerToken(req);
@@ -3987,6 +4017,18 @@ app.put("/api/auth/me", requireUser, async (req, res) => {
         throw new Error("Please enter a valid 6-digit pincode");
     }
 
+    // Instagram is part of the profile in both update modes above, so it's
+    // applied separately from the address fields.
+    if (body.instagram !== undefined) {
+      const instagram = normalizeInstagram(body.instagram);
+      if (!isValidInstagramHandle(instagram)) {
+        throw new Error(
+          "Enter a valid Instagram username (letters, numbers, dots and underscores only)"
+        );
+      }
+      update.instagram = instagram;
+    }
+
     const user = await User.findByIdAndUpdate(req.user.userId, update, {
       new: true,
       runValidators: true,
@@ -5946,6 +5988,7 @@ app.get("/api/admin/users", requireAdmin, async (req, res) => {
           walletBalance: { $ifNull: ["$walletBalance", 0] },
           referralCode: { $ifNull: ["$referralCode", ""] },
           referredByCode: { $ifNull: ["$referredByCode", ""] },
+          instagram: { $ifNull: ["$instagram", ""] },
           createdAt: 1,
           orderCount: { $size: "$orders" },
           totalSpent: { $sum: "$orders.totalAmount" },
@@ -6028,6 +6071,37 @@ app.patch("/api/admin/users/:id/referred-by", requireAdmin, async (req, res) => 
       success: true,
       message: `Linked to ${owner.referralCode}`,
       user: publicUser(user),
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// Admin: set (or clear) the Instagram handle for a customer account. Used
+// when an order/query arrives through Instagram and the customer didn't add
+// their handle from their profile. It then shows on their profile and on all
+// of their orders.
+app.patch("/api/admin/users/:id/instagram", requireAdmin, async (req, res) => {
+  try {
+    const instagram = normalizeInstagram(req.body?.instagram);
+    if (!isValidInstagramHandle(instagram)) {
+      return res.status(400).json({
+        success: false,
+        message: "Enter a valid Instagram username (letters, numbers, dots and underscores only)",
+      });
+    }
+
+    const user = await User.findByIdAndUpdate(
+      req.params.id,
+      { instagram },
+      { new: true, runValidators: true }
+    );
+    if (!user) return res.status(404).json({ success: false, message: "Customer not found" });
+
+    res.json({
+      success: true,
+      message: instagram ? `Instagram saved: @${instagram}` : "Instagram removed",
+      instagram,
     });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
@@ -8447,18 +8521,76 @@ app.post("/api/orders", requireUser, async (req, res) => {
 
 app.get("/api/orders", requireAdmin, async (req, res) => {
   try {
-    const orders = await Order.find().sort({ createdAt: -1 });
+    const orders = await Order.find().sort({ createdAt: -1 }).lean();
+
+    // Orders only snapshot the delivery details, so the customer's Instagram
+    // handle is looked up from their account here. `customer.instagram` (set
+    // on guest orders by the admin) wins when present.
+    const userIds = [...new Set(orders.map((order) => order.user).filter(Boolean).map(String))];
+    const instagramByUser = new Map();
+
+    if (userIds.length > 0) {
+      const accounts = await User.find({ _id: { $in: userIds } })
+        .select("instagram")
+        .lean();
+      accounts.forEach((account) =>
+        instagramByUser.set(String(account._id), account.instagram || "")
+      );
+    }
+
+    const shapedOrders = orders.map((order) => ({
+      ...order,
+      customer: {
+        ...order.customer,
+        instagram:
+          order.customer?.instagram || instagramByUser.get(String(order.user)) || "",
+      },
+    }));
 
     res.json({
       success: true,
-      count: orders.length,
-      orders,
+      count: shapedOrders.length,
+      orders: shapedOrders,
     });
   } catch {
     res.status(500).json({
       success: false,
       message: "Could not load orders",
     });
+  }
+});
+
+// Admin: paste an Instagram handle straight onto an order (e.g. the order
+// came from an Instagram DM). It's saved on the linked customer account so it
+// also appears in their profile and every other order; guest orders keep it
+// on the order itself.
+app.patch("/api/admin/orders/:id/instagram", requireAdmin, async (req, res) => {
+  try {
+    const instagram = normalizeInstagram(req.body?.instagram);
+    if (!isValidInstagramHandle(instagram)) {
+      return res.status(400).json({
+        success: false,
+        message: "Enter a valid Instagram username (letters, numbers, dots and underscores only)",
+      });
+    }
+
+    const order = await Order.findById(req.params.id);
+    if (!order) return res.status(404).json({ success: false, message: "Order not found" });
+
+    order.set("customer.instagram", instagram);
+    await order.save();
+
+    if (order.user) {
+      await User.findByIdAndUpdate(order.user, { instagram }, { runValidators: true });
+    }
+
+    res.json({
+      success: true,
+      message: instagram ? `Instagram saved: @${instagram}` : "Instagram removed",
+      instagram,
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
   }
 });
 
