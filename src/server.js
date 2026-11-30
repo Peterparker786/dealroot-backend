@@ -7544,7 +7544,7 @@ app.post("/api/admin/dropship-products", requireAdmin, async (req, res) => {
     const requestedMrp = Number(body.mrp);
     const mrp =
       Number.isFinite(requestedMrp) && requestedMrp > 0
-        ? Math.max(sellingPrice, requestedMrp)
+        ? Math.max(sellingPrice, Math.round(requestedMrp))
         : sellingPrice;
 
     const product = await Product.create({
@@ -7758,7 +7758,7 @@ app.put("/api/admin/dropship-products/:id", requireAdmin, async (req, res) => {
     const requestedMrp = Number(body.mrp);
     const mrp =
       Number.isFinite(requestedMrp) && requestedMrp > 0
-        ? Math.max(sellingPrice, requestedMrp)
+        ? Math.max(sellingPrice, Math.round(requestedMrp))
         : sellingPrice;
 
     const catalog = await Product.findById(entry.product);
@@ -10479,12 +10479,45 @@ async function backfillReferralCodes() {
   }
 }
 
+// Selling prices are shown as plain rupees, so a leftover ₹399.9 / ₹98.64
+// from an older calculation only confuses shoppers. Rounds every fractional
+// price/MRP in the catalogue to the nearest rupee once per boot (idempotent:
+// after the first pass nothing matches). MRP is kept at or above the price.
+async function normalizeWholeRupeePrices() {
+  try {
+    const products = await Product.find({
+      $expr: {
+        $or: [
+          { $ne: ["$price", { $floor: "$price" }] },
+          { $ne: ["$mrp", { $floor: "$mrp" }] },
+        ],
+      },
+    }).select("price mrp");
+
+    for (const product of products) {
+      const price = Math.max(0, Math.round(Number(product.price) || 0));
+      const mrp = Math.max(price, Math.round(Number(product.mrp) || 0));
+
+      product.price = price;
+      product.mrp = mrp;
+      await product.save();
+    }
+
+    if (products.length > 0) {
+      console.log(`Rounded ${products.length} product price(s) to whole rupees`);
+    }
+  } catch (error) {
+    console.error("Product price rounding failed:", error.message);
+  }
+}
+
 const startServer = async () => {
   try {
     await mongoose.connect(process.env.MONGODB_URI);
     console.log("MongoDB connected");
 
     backfillReferralCodes();
+    normalizeWholeRupeePrices();
     startCartRecoveryScheduler();
     startNewProductEmailScheduler();
     startDropshipSyncScheduler();

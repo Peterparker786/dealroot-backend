@@ -384,9 +384,11 @@ const sellingPriceFor = (sourcePrice, entry = {}) => {
 
   if (!Number.isFinite(source) || source <= 0) return 0;
 
+  // Selling prices are always whole rupees: a price like ₹399.9 or ₹98.64
+  // looks like a mistake to shoppers and creates confusion at checkout.
   if (String(entry.marginType || "").toLowerCase() === "flat") {
     const flat = Number(entry.marginValue);
-    return roundMoney(source + (Number.isFinite(flat) ? Math.max(0, flat) : 0));
+    return Math.round(source + (Number.isFinite(flat) ? Math.max(0, flat) : 0));
   }
 
   const savedPercent = Number(entry.marginValue);
@@ -398,7 +400,7 @@ const sellingPriceFor = (sourcePrice, entry = {}) => {
         ? Math.max(0, (legacyMultiplier - 1) * 100)
         : DEFAULT_MARGIN_PERCENT;
 
-  return roundMoney(source + (source * percent) / 100);
+  return Math.round(source + (source * percent) / 100);
 };
 
 // Human readable margin, e.g. "+100%" or "+₹200 flat".
@@ -1413,8 +1415,9 @@ function createDropshipSyncService({ Product, DropshipProduct }) {
     const sellingPrice = sellingPriceFor(live.price, entry);
     const update = {
       price: sellingPrice,
-      // MRP must never sit below the selling price.
-      mrp: Math.max(sellingPrice, Number(product.mrp) || 0),
+      // MRP must never sit below the selling price, and is kept whole-rupee
+      // like the price so the strikethrough amount has no decimals either.
+      mrp: Math.max(sellingPrice, Math.round(Number(product.mrp) || 0)),
     };
 
     if (live.inStock === false) {
