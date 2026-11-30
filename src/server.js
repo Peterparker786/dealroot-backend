@@ -1625,9 +1625,9 @@ const WalletTransaction = mongoose.model(
 // each hardcoding it.
 const STORE_SETTINGS_KEY = "store";
 const DEFAULT_DELIVERY_FEE = 59;
-// Orders at or above this subtotal must be paid online — Cash on Delivery is
-// not offered above it. Delivery itself is always charged.
-const FREE_DELIVERY_THRESHOLD = 499;
+// Orders at or above this paid subtotal ship free. (Cash on Delivery has its
+// own lower ₹499 cutoff below — that is a payment rule, not a delivery one.)
+const FREE_DELIVERY_THRESHOLD = 999;
 
 const storeSettingsSchema = new mongoose.Schema(
   {
@@ -1762,16 +1762,26 @@ const getStoreSettings = async () => {
   };
 };
 
-// Delivery is charged on every order at the admin-set flat rate — except for
-// products the admin marked "free delivery". With a mixed cart the fee is
-// still charged once (something has to be shipped), so it is waived only when
-// every paid item in the cart ships free. Free gifts never affect this.
+// Delivery is charged at the admin-set flat rate until the cart reaches the
+// free-delivery threshold; products the admin marked "free delivery" also
+// waive it, and a mixed cart is waived once every paid item ships free. Free
+// gifts never affect this.
 const deliveryFeeFor = async (items = []) => {
-  const { deliveryFee } = await getStoreSettings();
+  const { deliveryFee, freeDelivery, freeDeliveryThreshold } =
+    await getStoreSettings();
 
   const paidItems = Array.isArray(items)
     ? items.filter((item) => !item.freeGift)
     : [];
+
+  if (freeDelivery) return 0;
+
+  const paidSubtotal = paidItems.reduce(
+    (sum, item) => sum + Number(item.subtotal || 0),
+    0
+  );
+
+  if (paidSubtotal > 0 && paidSubtotal >= freeDeliveryThreshold) return 0;
 
   if (
     paidItems.length > 0 &&
