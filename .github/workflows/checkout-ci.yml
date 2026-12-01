@@ -1,0 +1,18 @@
+name: Checkout verification
+on:
+  pull_request:
+  push:
+    branches: ["feat/email-otp-checkout", "fix/purchase-recovery-safety"]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm ci
+      - run: npm test
+      - run: node --check src/server.js
