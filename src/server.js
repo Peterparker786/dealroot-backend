@@ -5908,6 +5908,54 @@ app.delete("/api/admin/sales-entries/:id", requireAdmin, async (req, res) => {
 
 // Admin-only: Sales statistics endpoint
 
+// AI Business Centre v1: admin-only aggregate business data. No autonomous writes.
+app.get("/api/admin/business-centre", requireAdmin, async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  try {
+    const now = new Date();
+    const since = new Date(+now - 7 * 86400000);
+    const [orderGroups, inventoryGroups, lowStock, settings] = await Promise.all([
+      Order.aggregate([
+        { $match: { createdAt: { $gte: since, $lte: now } } },
+        { $group: {
+          _id: { orderStatus: "$orderStatus", paymentStatus: "$paymentStatus" },
+          count: { $sum: 1 },
+          orderValue: { $sum: { $ifNull: ["$totalAmount", 0] } },
+          walletUsed: { $sum: { $ifNull: ["$walletUsed", 0] } }
+        } }
+      ]).option({ maxTimeMS: 10000 }),
+      Product.aggregate([
+        { $group: {
+          _id: null, total: { $sum: 1 },
+          outOfStock: { $sum: { $cond: [{ $lte: ["$stock", 0] }, 1, 0] } },
+          lowStock: { $sum: { $cond: [{ $and: [{ $gt: ["$stock", 0] }, { $lte: ["$stock", 3] }] }, 1, 0] } }
+        } }
+      ]).option({ maxTimeMS: 10000 }),
+      Product.find({ stock: { $lte: 3 } }).select("title brand stock price").sort({ stock: 1, _id: 1 }).limit(15).maxTimeMS(10000).lean(),
+      getStoreSettings()
+    ]);
+    const sum = (groups, key) => groups.reduce((n, row) => n + (Number(row[key]) || 0), 0);
+    const delivered = orderGroups.filter(row => ["delivered", "completed"].includes(row._id.orderStatus));
+    const paidDelivered = delivered.filter(row => row._id.paymentStatus === "paid");
+    const paid = orderGroups.filter(row => row._id.paymentStatus === "paid" && !["cancelled","returned","not_delivered"].includes(row._id.orderStatus));
+    const inventory = inventoryGroups[0] || { total: 0, outOfStock: 0, lowStock: 0 };
+    const recommendations = [];
+    if (inventory.outOfStock > 0) recommendations.push({ agent: "inventory", priority: "high", title: "Review out-of-stock listings", detail: "Check any active promotions against available inventory. No ads changed." });
+    if (inventory.lowStock > 0) recommendations.push({ agent: "inventory", priority: "medium", title: "Review low-stock products", detail: "Avoid promoting quantities that cannot be fulfilled." });
+    if (sum(paid, "count") === 0) recommendations.push({ agent: "sales", priority: "high", title: "Check checkout and payment tracking", detail: "No eligible paid order records in the selected creation-date window; confirm payments and funnel data." });
+    recommendations.push({ agent: "finance", priority: "high", title: "Complete product cost data", detail: "Net profit cannot be verified without COGS, courier, payment, taxes, returns and advertising costs." });
+    res.json({ success: true, generatedAt: now.toISOString(), since: since.toISOString(), mode: "read_only",
+      orders: { created: sum(orderGroups,"count"), paid: sum(paid,"count"), delivered: sum(delivered,"count"), paidDelivered: sum(paidDelivered,"count"), paidOrderValue: roundMoney(sum(paid,"orderValue")), paidOrderValueLessWallet: roundMoney(sum(paid,"orderValue") - sum(paid,"walletUsed")), statusGroups: orderGroups },
+      inventory: { total: inventory.total, outOfStock: inventory.outOfStock, lowStock: inventory.lowStock, alerts: lowStock },
+      settings: { deliveryFee: settings.deliveryFee, freeDeliveryThreshold: settings.freeDeliveryThreshold, configuredCourierCost: settings.courierCostPerOrder },
+      recommendations, missing: ["Actual ad spend", "Per-item purchase costs", "Confirmed net profit", "Live funnel analytics"], autonomousActionsEnabled: false
+    });
+  } catch (error) {
+    console.error("Business centre read failed:", error.message);
+    res.status(500).json({ success: false, message: "Business data unavailable" });
+  }
+});
+
 app.get("/api/admin/sales-stats", requireAdmin, async (req, res) => {
   try {
     // "all" (default) | "7d" | "30d" | "1y"
