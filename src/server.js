@@ -1657,7 +1657,7 @@ const STORE_SETTINGS_KEY = "store";
 const DEFAULT_DELIVERY_FEE = 59;
 // Orders at or above this paid subtotal ship free. (Cash on Delivery has its
 // own lower ₹499 cutoff below — that is a payment rule, not a delivery one.)
-const FREE_DELIVERY_THRESHOLD = 999;
+const FREE_DELIVERY_THRESHOLD = 495;
 
 const storeSettingsSchema = new mongoose.Schema(
   {
@@ -1796,7 +1796,7 @@ const getStoreSettings = async () => {
 // free-delivery threshold; products the admin marked "free delivery" also
 // waive it, and a mixed cart is waived once every paid item ships free. Free
 // gifts never affect this.
-const deliveryFeeFor = async (items = []) => {
+const deliveryFeeFor = async (items = [], paymentMethod = 'razorpay') => {
   const { deliveryFee, freeDelivery, freeDeliveryThreshold } =
     await getStoreSettings();
 
@@ -1804,6 +1804,8 @@ const deliveryFeeFor = async (items = []) => {
     ? items.filter((item) => !item.freeGift)
     : [];
 
+  if (paymentMethod === 'cod') return 79;
+  // Preserve explicit prepaid free-delivery overrides.
   if (freeDelivery) return 0;
 
   const paidSubtotal = paidItems.reduce(
@@ -1820,7 +1822,7 @@ const deliveryFeeFor = async (items = []) => {
     return 0;
   }
 
-  return roundMoney(deliveryFee);
+  return paidSubtotal >= 299 ? 19 : paidSubtotal >= 199 ? 39 : 49;
 };
 
 // Builds this user's permanent personal referral code from their first
@@ -2228,6 +2230,7 @@ const resolveCouponForOrder = async (
   customerEmail = ""
 ) => {
   const normalizedCoupon = normaliseCouponCode(couponCode);
+  if (normalizedCoupon === 'DEAL80') throw new Error('DEAL80 has ended. Shop our direct-price deals instead.');
 
   let discountAmount = 0;
   // If the coupon used is one the admin assigned to a specific customer,
@@ -2505,7 +2508,7 @@ const buildOnlinePaymentQuote = async ({
     });
   }
 
-  const deliveryFee = await deliveryFeeFor(orderItems);
+  const deliveryFee = await deliveryFeeFor(orderItems, paymentMethod);
   // Coupons no longer discount the order upfront — the full price is always
   // charged, and `discountAmount` (computed above) is instead credited to
   // the buyer's wallet as cashback once the order is delivered (see the
@@ -6586,7 +6589,7 @@ app.post("/api/admin/orders", requireAdmin, async (req, res) => {
           cleanCustomer.email
         );
 
-      const deliveryFee = await deliveryFeeFor(orderItems);
+      const deliveryFee = await deliveryFeeFor(orderItems, paymentMethod);
       // Full price always charged — discountAmount becomes cashback, credited
       // to the buyer's wallet once this order is marked delivered.
       const totalAmount = roundMoney(subtotal + deliveryFee);
@@ -6874,7 +6877,7 @@ app.get("/api/coupons/available", optionalUser, async (req, res) => {
       .sort({ createdAt: -1 })
       .lean();
 
-    const coupons = formatPublicCoupons(rawCoupons, customerEmail, now);
+    const coupons = formatPublicCoupons(rawCoupons, customerEmail, now).filter(coupon => coupon.code !== 'DEAL80');
 
     res.json({
       success: true,
@@ -6892,6 +6895,7 @@ app.post("/api/coupons/apply", optionalUser, async (req, res) => {
   try {
     const { code, subtotal, paymentMethod } = req.body;
     const normalizedCode = String(code || "").trim().toUpperCase();
+    if (normalizedCode === "DEAL80") return res.status(400).json({ success: false, message: "DEAL80 has ended. Shop our direct-price deals instead." });
     // The checkout window sends this as a number, but a stale client can send
     // a string (or nothing) — coerce it so the minimum-order check and the
     // percentage maths below can't silently produce NaN.
@@ -8543,264 +8547,7 @@ app.post("/api/payments/razorpay/webhook", async (req, res) => {
   }
 });
 
-app.post("/api/orders", requireUser, async (req, res) => {
-  const session = await mongoose.startSession();
-
-  try {
-    const { customer, items, paymentMethod, couponCode, giftProductId } = req.body;
-    const normalizedCoupon = String(couponCode || "")
-      .trim()
-      .toUpperCase();
-
-   const cleanCustomer = {
-  name: String(customer?.name || "").trim(),
-  email: String(customer?.email || req.user?.email || "").trim().toLowerCase(),
-  phone: String(customer?.phone || "").replace(/\D/g, ""),
-  state: String(customer?.state || "").trim(),
-  address: String(customer?.address || "").trim(),
-  city: String(customer?.city || "").trim(),
-  pincode: String(customer?.pincode || "").replace(/\D/g, ""),
-};
-
-    if (
-      !cleanCustomer.name ||
-      !cleanCustomer.address ||
-      !cleanCustomer.city ||
-      cleanCustomer.phone.length !== 10 ||
-      cleanCustomer.pincode.length !== 6
-    ) {
-      throw new Error("Please enter valid delivery details");
-    }
-
-    if (!/^\S+@\S+\.\S+$/.test(cleanCustomer.email)) {
-      throw new Error(
-        "Please enter a valid email address so we can send order updates"
-      );
-    }
-
-    if (!Array.isArray(items) || !items.length) {
-      throw new Error("Your cart is empty");
-    }
-
-    if (paymentMethod && paymentMethod !== "cod") {
-      throw new Error(
-        "Online payment is not available yet. Please choose Cash on Delivery."
-      );
-    }
-
-    let couponRecord = null;
-
-    if (normalizedCoupon) {
-      couponRecord = await Coupon.findOne({
-        code: normalizedCoupon,
-        active: true,
-      });
-
-      if (!couponRecord) {
-        throw new Error("Invalid coupon code");
-      }
-
-      if (
-        couponRecord.expiryDate &&
-        new Date(couponRecord.expiryDate) < new Date()
-      ) {
-        throw new Error("Coupon expired");
-      }
-    }
-
-    let order;
-
-    await session.withTransaction(async () => {
-      const orderItems = [];
-      let subtotal = 0;
-
-      for (const item of items) {
-        const productId = item?.productId;
-        const quantity = Number(item?.quantity);
-
-        if (
-          !mongoose.Types.ObjectId.isValid(productId) ||
-          !Number.isInteger(quantity) ||
-          quantity < 1
-        ) {
-          throw new Error("Invalid product or quantity in cart");
-        }
-
-        const product = await Product.findOneAndUpdate(
-          {
-            _id: productId,
-            stock: { $gte: quantity },
-          },
-          { $inc: { stock: -quantity } },
-          { new: true, session }
-        );
-
-        if (!product) {
-          throw new Error(
-            "A product is unavailable or does not have enough stock"
-          );
-        }
-
-        const lineTotal = product.price * quantity;
-        subtotal += lineTotal;
-
-        orderItems.push({
-          product: product._id,
-          brand: product.brand,
-          title: product.title,
-          images: product.images || [],
-          price: product.price,
-          quantity,
-          subtotal: lineTotal,
-          freeDelivery: Boolean(product.freeDelivery),
-        });
-      }
-
-      // Free gift: validated against the paid subtotal, added as a ₹0 line
-      // item, and its stock decremented inside this same transaction.
-      const giftProduct = await resolveFreeGift(giftProductId, subtotal);
-
-      if (giftProduct) {
-        const giftStock = await Product.findOneAndUpdate(
-          { _id: giftProduct._id, stock: { $gte: 1 } },
-          { $inc: { stock: -1 } },
-          { new: true, session }
-        );
-
-        if (!giftStock) {
-          throw new Error("The selected free gift is out of stock");
-        }
-
-        orderItems.push({
-          product: giftProduct._id,
-          brand: giftProduct.brand,
-          title: giftProduct.title,
-          images: giftProduct.images || [],
-          price: 0,
-          quantity: 1,
-          subtotal: 0,
-          freeGift: true,
-        });
-      }
-
-      const normalizedCity = cleanCustomer.city
-      const deliveryFee = await deliveryFeeFor(orderItems);
-
-      // This endpoint only ever creates Cash on Delivery orders — block it
-      // outright once the cart hits the free-delivery threshold, same rule
-      // as the online-checkout path above.
-      if (subtotal >= 499) {
-        throw new Error(
-          "Cash on Delivery isn't available for orders of ₹499 or more. Please use online checkout."
-        );
-      }
-
-      let discountAmount = 0;
-
-      if (couponRecord) {
-        if (subtotal < couponRecord.minimumOrder) {
-          throw new Error(
-            "Minimum order ₹" + couponRecord.minimumOrder + " for this coupon"
-          );
-        }
-
-        // Same per-customer usage-limit rule as resolveCouponForOrder, which
-        // this COD path predates and therefore never applied.
-        if (
-          couponRecord.maxUses &&
-          couponUsageForEmail(couponRecord, cleanCustomer.email) >=
-            couponRecord.maxUses
-        ) {
-          throw new Error(
-            `You have already used this coupon the maximum ${
-              couponRecord.maxUses
-            } time${couponRecord.maxUses > 1 ? "s" : ""}`
-          );
-        }
-
-        if (couponRecord.discountType === "percentage") {
-          discountAmount = Math.round(
-            (subtotal * couponRecord.discountValue) / 100
-          );
-
-          if (
-            couponRecord.maximumDiscount &&
-            discountAmount > couponRecord.maximumDiscount
-          ) {
-            discountAmount = couponRecord.maximumDiscount;
-          }
-        } else {
-          discountAmount = Math.min(
-            couponRecord.discountValue,
-            subtotal
-          );
-        }
-      }
-
-      [order] = await Order.create(
-        [
-          {
-            orderNumber: createOrderNumber(),
-            user: req.user?.userId || null,
-            customer: cleanCustomer,
-            items: orderItems,
-            deliveryFee,
-            couponCode: normalizedCoupon,
-            discountAmount,
-            // Full price always charged — discountAmount is credited as
-            // cashback to the buyer's wallet once delivered, not taken off
-            // the order total upfront.
-            totalAmount: subtotal + deliveryFee,
-            deliveryType: "courier",
-            paymentMethod: "cod",
-          },
-        ],
-        { session }
-      );
-
-      try {
-        await incrementCouponUsage(normalizedCoupon, cleanCustomer.email, session);
-      } catch (error) {
-        console.error("Coupon usage increment failed:", error.message);
-      }
-
-      if (req.user?.userId) {
-        await User.findByIdAndUpdate(
-          req.user.userId,
-          { $set: cleanCustomer },
-          { session, runValidators: true }
-        );
-      }
-    });
-
-    if (order) {
-      // Notify customer + owner without blocking the order response.
-      sendOrderEmails(order).catch((error) =>
-        console.error("Order email failed:", error.message)
-      );
-      sendPurchaseConversionForOrder({
-        order,
-        tracking: sanitizeTrackingInput(req.body?.metaTracking, req),
-        OrderModel: Order,
-      }).catch((error) =>
-        console.error("Meta CAPI Purchase dispatch failed:", error.message)
-      );
-    }
-
-    res.status(201).json({
-      success: true,
-      message: "Your order has been placed successfully",
-      order,
-    });
-  } catch (error) {
-    res.status(400).json({
-      success: false,
-      message: error.message || "Could not place your order",
-    });
-  } finally {
-    await session.endSession();
-  }
-});
+app.post("/api/orders", requireUser, (req, res) => res.status(400).json({ success: false, message: "Please use secure checkout to pay your delivery charge online before placing a COD order." }));
 
 app.get("/api/orders", requireAdmin, async (req, res) => {
   try {
