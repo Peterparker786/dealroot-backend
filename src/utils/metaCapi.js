@@ -6,6 +6,19 @@ const DEFAULT_STORE_PUBLIC_URL = "https://www.dealroot.store";
 const CLAIM_LEASE_MS = 2 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 8000;
 const inFlightEventIds = new Set();
+const PURCHASE_ORDER_STATUSES = ["placed", "confirmed", "packed", "shipped", "delivered"];
+
+// Only purchases explicitly queued by a new, successful storefront checkout
+// are eligible. Existing records are not backfilled when CAPI is enabled.
+const isEligibleMetaPurchaseOrder = (order) => {
+  if (!order?.metaPurchaseEligibleAt || !PURCHASE_ORDER_STATUSES.includes(order.orderStatus)) return false;
+  const eligibleAt = new Date(order.metaPurchaseEligibleAt).getTime();
+  if (!Number.isFinite(eligibleAt) || eligibleAt > Date.now() || eligibleAt < Date.now() - 48 * 60 * 60 * 1000) return false;
+  if (order.paymentMethod === "razorpay") return order.paymentStatus === "paid";
+  if (order.paymentMethod !== "cod") return false;
+  if (order.paymentStatus === "paid" || order.paymentStatus === "partially_paid") return true;
+  return order.paymentStatus === "pending" && Number(order.deliveryFee) === 0;
+};
 
 const roundMoney = (amount) =>
   Math.round((Number(amount || 0) + Number.EPSILON) * 100) / 100;
@@ -257,7 +270,10 @@ const sendMetaCapiRequest = async ({
 
       const responseData = await response.json().catch(() => ({}));
       if (response.ok) {
-        return { ok: true, status: response.status, responseData };
+        if (Number(responseData?.events_received) > 0) {
+          return { ok: true, status: response.status, responseData };
+        }
+        return { ok: false, status: response.status, error: "Meta did not acknowledge any events", responseData };
       }
 
       const isTransient = response.status === 429 || response.status >= 500;
@@ -316,6 +332,10 @@ const sendPurchaseConversionForOrder = async ({
     const config = getMetaCapiConfig();
     if (!config.enabled) {
       return { sent: false, reason: "not_configured" };
+    }
+
+    if (!isEligibleMetaPurchaseOrder(order)) {
+      return { sent: false, reason: "not_eligible" };
     }
 
     const { eventId, body } = buildPurchaseCapiPayload(order, tracking, config);
@@ -389,10 +409,11 @@ const sendPurchaseConversionForOrder = async ({
         ).catch(() => {});
       }
 
+      console.info("Meta CAPI Purchase acknowledged (events_received=" + Number(result.responseData.events_received) + ")");
       return {
         sent: true,
         eventId,
-        eventsReceived: result.responseData?.events_received ?? null,
+        eventsReceived: result.responseData.events_received,
       };
     } finally {
       inFlightEventIds.delete(eventId);
@@ -424,10 +445,15 @@ const retryPendingMetaPurchases = async ({
   const staleBefore = new Date(Date.now() - CLAIM_LEASE_MS);
 
   const pendingOrders = await OrderModel.find({
-    createdAt: { $gte: cutoff },
+    metaPurchaseEligibleAt: { $gte: cutoff, $lte: new Date() },
     metaPurchaseSentAt: null,
     metaPurchaseAttempts: { $lt: maxAttempts },
-    orderStatus: { $nin: ["cancelled", "returned"] },
+    orderStatus: { $in: PURCHASE_ORDER_STATUSES },
+    $and: [{ $or: [
+      { paymentMethod: "razorpay", paymentStatus: "paid" },
+      { paymentMethod: "cod", paymentStatus: { $in: ["paid", "partially_paid"] } },
+      { paymentMethod: "cod", paymentStatus: "pending", deliveryFee: 0 },
+    ] }],
     $or: [
       { metaPurchaseClaimedAt: null },
       { metaPurchaseClaimedAt: { $exists: false } },
@@ -472,6 +498,7 @@ module.exports = {
   computeOrderRevenueValue,
   extractCatalogItemId,
   getMetaCapiConfig,
+  isEligibleMetaPurchaseOrder,
   normalizePhoneForMeta,
   retryPendingMetaPurchases,
   sanitizeTrackingInput,
