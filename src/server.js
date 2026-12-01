@@ -10814,6 +10814,7 @@ const startMetaCapiRecoveryScheduler = () => {
 const startServer = async () => {
   try {
     await mongoose.connect(process.env.MONGODB_URI);
+    await LoginOtp.init();
     console.log("MongoDB connected");
 
     backfillReferralCodes();
