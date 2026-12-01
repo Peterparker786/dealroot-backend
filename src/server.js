@@ -26,6 +26,13 @@ const {
   createDropshipSyncService,
 } = require("./dropship-sync");
 const { fetchDigihaatRenderedProduct } = require("./digihaat-render");
+const {
+  getMetaCapiConfig,
+  retryPendingMetaPurchases,
+  sanitizeTrackingInput,
+  sendPurchaseConversionForOrder,
+} = require("./utils/metaCapi");
+const { formatPublicCoupons } = require("./utils/publicCoupons");
 
 // Escapes user-provided text before it is placed inside HTML emails.
 const xmlEscape = (value) =>
@@ -1314,6 +1321,12 @@ referralOwnerCredited: { type: Boolean, default: false },
     // Auto-refund tracking fields (populated when Razorpay refund is initiated).
     refundId: { type: String, default: "", trim: true },
     refundedAt: { type: Date, default: null },
+    // Meta Conversions API deduplication & crash-recovery fields.
+    metaPurchaseEventId: { type: String, default: "", trim: true },
+    metaPurchaseClaimedAt: { type: Date, default: null },
+    metaPurchaseSentAt: { type: Date, default: null },
+    metaPurchaseAttempts: { type: Number, default: 0 },
+    metaPurchaseLastError: { type: String, default: "", trim: true },
   },
   { timestamps: true }
 );
@@ -1460,6 +1473,13 @@ amountInPaise: { type: Number, required: true, min: 1 },
       type: String,
       default: "",
       trim: true,
+    },
+    metaTracking: {
+      fbp: { type: String, default: "", trim: true },
+      fbc: { type: String, default: "", trim: true },
+      eventSourceUrl: { type: String, default: "", trim: true },
+      clientIpAddress: { type: String, default: "", trim: true },
+      clientUserAgent: { type: String, default: "", trim: true },
     },
     expiresAt: {
       type: Date,
@@ -2718,17 +2738,42 @@ const getCapturedRazorpayPayment = async ({
   throw error;
 };
 
+const extractSessionTracking = (paymentSessionRecord) => {
+  const raw =
+    paymentSessionRecord?.metaTracking &&
+    typeof paymentSessionRecord.metaTracking.toObject === "function"
+      ? paymentSessionRecord.metaTracking.toObject()
+      : paymentSessionRecord?.metaTracking || {};
+  return Object.fromEntries(
+    Object.entries(raw).filter(([, value]) => Boolean(value))
+  );
+};
+
 const finaliseRazorpayPayment = async ({
   paymentSessionRecord,
   payment,
   razorpaySignature = "",
+  tracking = null,
   isRetry = false,
 }) => {
   if (
     paymentSessionRecord.status === "paid" &&
     paymentSessionRecord.order
   ) {
-    return Order.findById(paymentSessionRecord.order);
+    const existingOrder = await Order.findById(paymentSessionRecord.order);
+    if (existingOrder && !existingOrder.metaPurchaseSentAt) {
+      sendPurchaseConversionForOrder({
+        order: existingOrder,
+        tracking: {
+          ...extractSessionTracking(paymentSessionRecord),
+          ...(tracking || {}),
+        },
+        OrderModel: Order,
+      }).catch((error) =>
+        console.error("Meta CAPI Purchase recovery failed:", error.message)
+      );
+    }
+    return existingOrder;
   }
 
   const databaseSession = await mongoose.startSession();
@@ -2922,6 +2967,16 @@ codAmount: currentPaymentSession.codAmount,
       sendOrderEmails(completedOrder).catch((error) =>
         console.error("Order email failed:", error.message)
       );
+      sendPurchaseConversionForOrder({
+        order: completedOrder,
+        tracking: {
+          ...extractSessionTracking(paymentSessionRecord),
+          ...(tracking || {}),
+        },
+        OrderModel: Order,
+      }).catch((error) =>
+        console.error("Meta CAPI Purchase dispatch failed:", error.message)
+      );
     }
 
     return completedOrder;
@@ -2949,6 +3004,7 @@ codAmount: currentPaymentSession.codAmount,
           paymentSessionRecord,
           payment,
           razorpaySignature,
+          tracking,
           isRetry: true,
         });
       }
@@ -3019,7 +3075,12 @@ codAmount: currentPaymentSession.codAmount,
 // Free delivery + Cash on Delivery leaves ₹0 to charge online, and Razorpay
 // cannot open for ₹0. The order is created directly instead, with the same
 // stock, wallet, coupon and referral handling as a paid order.
-const createZeroPaymentOrder = async ({ quote, orderNumber, userId }) => {
+const createZeroPaymentOrder = async ({
+  quote,
+  orderNumber,
+  userId,
+  tracking = {},
+}) => {
   const databaseSession = await mongoose.startSession();
   let completedOrder = null;
 
@@ -3147,6 +3208,13 @@ const createZeroPaymentOrder = async ({ quote, orderNumber, userId }) => {
   if (completedOrder) {
     sendOrderEmails(completedOrder).catch((error) =>
       console.error("Order email failed:", error.message)
+    );
+    sendPurchaseConversionForOrder({
+      order: completedOrder,
+      tracking,
+      OrderModel: Order,
+    }).catch((error) =>
+      console.error("Meta CAPI Purchase dispatch failed:", error.message)
     );
   }
 
@@ -6665,6 +6733,62 @@ app.post(
   }
 );
 
+// Public list of active storewide promo coupons (never exposes perUserUsage,
+// assignedUserEmail, or referral bonus PII). Lets Checkout show DEAL80 & other
+// active offers as one-click options.
+app.get("/api/coupons/available", optionalUser, async (req, res) => {
+  try {
+    const now = new Date();
+    let customerEmail = "";
+
+    if (req.user?.userId) {
+      const account = await User.findById(req.user.userId)
+        .select("email")
+        .lean();
+      customerEmail = String(account?.email || "")
+        .trim()
+        .toLowerCase();
+    }
+
+    const rawCoupons = await Coupon.find({
+      active: true,
+      $and: [
+        {
+          $or: [
+            { expiryDate: null },
+            { expiryDate: { $exists: false } },
+            { expiryDate: { $gt: now } },
+          ],
+        },
+        {
+          $or: [
+            { assignedUserEmail: "" },
+            { assignedUserEmail: { $exists: false } },
+            { assignedUserEmail: null },
+          ],
+        },
+      ],
+    })
+      .select(
+        "_id code discountType discountValue minimumOrder maximumDiscount paymentModes maxUses perUserUsage expiryDate active assignedUserEmail"
+      )
+      .sort({ createdAt: -1 })
+      .lean();
+
+    const coupons = formatPublicCoupons(rawCoupons, customerEmail, now);
+
+    res.json({
+      success: true,
+      coupons,
+    });
+  } catch (err) {
+    res.status(500).json({
+      success: false,
+      message: err.message || "Could not load offers",
+    });
+  }
+});
+
 app.post("/api/coupons/apply", optionalUser, async (req, res) => {
   try {
     const { code, subtotal, paymentMethod } = req.body;
@@ -8059,6 +8183,7 @@ app.post(
   userId: req.user?.userId || null,
 });
       const orderNumber = createOrderNumber();
+      const tracking = sanitizeTrackingInput(req.body?.metaTracking, req);
 
       // Free delivery + Cash on Delivery: there is nothing to charge online.
       if (quote.amountInPaise < 1) {
@@ -8066,6 +8191,7 @@ app.post(
           quote,
           orderNumber,
           userId: req.user?.userId || null,
+          tracking,
         });
 
         return res.status(201).json({
@@ -8108,6 +8234,7 @@ paymentMethod: req.body.paymentMethod || "razorpay",
         amountInPaise: quote.amountInPaise,
         deliveryType: quote.deliveryType,
         razorpayOrderId: razorpayOrder.id,
+        metaTracking: tracking,
         expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
       });
 
@@ -8211,6 +8338,7 @@ app.post(
         paymentSessionRecord,
         payment,
         razorpaySignature,
+        tracking: sanitizeTrackingInput(req.body?.metaTracking, req),
       });
 
       res.status(201).json({
@@ -8550,6 +8678,13 @@ app.post("/api/orders", requireUser, async (req, res) => {
       // Notify customer + owner without blocking the order response.
       sendOrderEmails(order).catch((error) =>
         console.error("Order email failed:", error.message)
+      );
+      sendPurchaseConversionForOrder({
+        order,
+        tracking: sanitizeTrackingInput(req.body?.metaTracking, req),
+        OrderModel: Order,
+      }).catch((error) =>
+        console.error("Meta CAPI Purchase dispatch failed:", error.message)
       );
     }
 
@@ -10561,6 +10696,22 @@ async function normalizeWholeRupeePrices() {
   }
 }
 
+const startMetaCapiRecoveryScheduler = () => {
+  if (!getMetaCapiConfig().enabled) return;
+
+  const runSweep = () => {
+    retryPendingMetaPurchases({
+      OrderModel: Order,
+      PaymentSessionModel: PaymentSession,
+    }).catch((err) =>
+      console.error("Meta CAPI recovery sweep failed:", err.message)
+    );
+  };
+
+  setTimeout(runSweep, 30 * 1000).unref?.();
+  setInterval(runSweep, 30 * 60 * 1000).unref?.();
+};
+
 const startServer = async () => {
   try {
     await mongoose.connect(process.env.MONGODB_URI);
@@ -10571,6 +10722,7 @@ const startServer = async () => {
     startCartRecoveryScheduler();
     startNewProductEmailScheduler();
     startDropshipSyncScheduler();
+    startMetaCapiRecoveryScheduler();
 
     try {
       const count = await Category.countDocuments();
