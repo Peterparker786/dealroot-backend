@@ -1634,6 +1634,16 @@ const PaymentSession = mongoose.model(
   paymentSessionSchema
 );
 const User = mongoose.model("User", userSchema);
+
+const LoginOtp = mongoose.model("LoginOtp", new mongoose.Schema({
+  email: { type: String, required: true, unique: true },
+  digest: { type: String, required: true, select: false },
+  expiresAt: { type: Date, required: true, index: { expires: 0 } },
+  resendAt: { type: Date, required: true },
+  attempts: { type: Number, default: 0 },
+  consumed: { type: Boolean, default: false },
+}));
+
 const WalletTransaction = mongoose.model(
   "WalletTransaction",
   walletTransactionSchema
@@ -3497,6 +3507,95 @@ app.post("/api/admin/email-test", requireAdmin, async (req, res) => {
       success: false,
       message: "Email failed: " + (e.message || "unknown error"),
     });
+  }
+});
+
+
+const loginOtpSendLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, limit: 8, standardHeaders: true, legacyHeaders: false,
+  message: { success: false, message: "Too many code requests. Try again in 15 minutes." },
+});
+const loginOtpVerifyLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, limit: 25, standardHeaders: true, legacyHeaders: false,
+  message: { success: false, message: "Too many attempts. Try again in 15 minutes." },
+});
+const normalizeLoginEmail = (value) => typeof value === "string" ? value.trim().toLowerCase() : "";
+const validLoginEmail = (email) => email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+const loginOtpDigest = (email, otp) => crypto.createHmac("sha256", jwtSecret)
+  .update("dealroot-login-otp-v1:" + email + ":" + otp).digest("hex");
+
+app.post("/api/auth/login-otp/request", loginOtpSendLimiter, async (req, res) => {
+  const email = normalizeLoginEmail(req.body?.email);
+  if (!validLoginEmail(email)) return res.status(400).json({ success: false, message: "Enter a valid email address." });
+  const now = new Date();
+  const otp = String(crypto.randomInt(100000, 1000000));
+  const digest = loginOtpDigest(email, otp);
+  try {
+    // Atomic per-address cooldown, independent of IP and server restarts.
+    // Unique index makes concurrent upserts fail closed.
+    try {
+      await LoginOtp.findOneAndUpdate(
+        { email, resendAt: { $lte: now } },
+        { $set: { digest, expiresAt: new Date(+now + 600000), resendAt: new Date(+now + 60000), attempts: 0, consumed: false } },
+        { upsert: true, new: true }
+      );
+    } catch (error) {
+      if (error?.code === 11000) return res.status(429).json({ success: false, message: "Please wait 60 seconds before requesting another code." });
+      throw error;
+    }
+    try {
+      await sendOTP(email, otp, "Your Dealroot sign-in code", "Sign in to Dealroot", "Use this code to securely continue shopping:");
+    } catch {
+      await LoginOtp.deleteOne({ email, digest }).catch(() => {});
+      return res.status(503).json({ success: false, message: "Could not send the code. Please try again or use password login." });
+    }
+    return res.json({ success: true, message: "Verification code sent. Check your email.", resendIn: 60 });
+  } catch {
+    return res.status(503).json({ success: false, message: "Could not send the code. Please try again." });
+  }
+});
+
+app.post("/api/auth/login-otp/verify", loginOtpVerifyLimiter, async (req, res) => {
+  const email = normalizeLoginEmail(req.body?.email);
+  const otp = typeof req.body?.otp === "string" ? req.body.otp.trim() : "";
+  if (!validLoginEmail(email) || !/^\d{6}$/.test(otp)) return res.status(400).json({ success: false, message: "Enter your email and 6-digit code." });
+  const digest = loginOtpDigest(email, otp);
+  try {
+    // Atomically consume only the matching unexpired code. Concurrent requests
+    // cannot issue multiple sessions from the same challenge.
+    const filter = { email, expiresAt: { $gt: new Date() }, consumed: false, attempts: { $lt: 5 } };
+    const challenge = await LoginOtp.findOneAndUpdate({ ...filter, digest }, { $set: { consumed: true } });
+    if (!challenge) {
+      await LoginOtp.updateOne({ ...filter, digest: { $ne: digest } }, { $inc: { attempts: 1 } });
+      return res.status(401).json({ success: false, message: "Invalid or expired code. Request a new code after five attempts." });
+    }
+    let user = await User.findOne({ email });
+    let created = false;
+    if (!user) {
+      try {
+        user = await User.create({
+          name: "Customer",
+          email,
+          passwordHash: await bcrypt.hash(crypto.randomBytes(32).toString("hex"), 12),
+        });
+        created = true;
+      } catch (error) {
+        if (error?.code !== 11000) throw error;
+        user = await User.findOne({ email });
+        if (!user) throw error;
+      }
+    }
+    if (!user.referralCode) {
+      try {
+        const referralCode = await generateReferralCode(user);
+        await User.updateOne({ _id: user._id, referralCode: { $exists: false } }, { $set: { referralCode } });
+        user = await User.findById(user._id);
+      } catch { /* Referral backfill can recover; never block a verified login. */ }
+    }
+    const token = jwt.sign({ role: "user", userId: user._id }, jwtSecret, { expiresIn: "7d" });
+    return res.json({ success: true, token, user: publicUser(user), created });
+  } catch {
+    return res.status(500).json({ success: false, message: "Could not sign in. Request a new code and try again." });
   }
 });
 
@@ -10715,6 +10814,7 @@ const startMetaCapiRecoveryScheduler = () => {
 const startServer = async () => {
   try {
     await mongoose.connect(process.env.MONGODB_URI);
+    await LoginOtp.init();
     console.log("MongoDB connected");
 
     backfillReferralCodes();
