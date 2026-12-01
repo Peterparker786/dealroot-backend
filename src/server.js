@@ -1322,6 +1322,7 @@ referralOwnerCredited: { type: Boolean, default: false },
     refundId: { type: String, default: "", trim: true },
     refundedAt: { type: Date, default: null },
     // Meta Conversions API deduplication & crash-recovery fields.
+    metaPurchaseEligibleAt: { type: Date, default: null },
     metaPurchaseEventId: { type: String, default: "", trim: true },
     metaPurchaseClaimedAt: { type: Date, default: null },
     metaPurchaseSentAt: { type: Date, default: null },
@@ -2891,6 +2892,7 @@ codAmount: currentPaymentSession.codAmount,
             razorpayPaymentId: payment.id,
             razorpaySignature,
             paymentCapturedAt: new Date(),
+            metaPurchaseEligibleAt: new Date(),
           },
         ],
         { session: databaseSession }
@@ -3135,6 +3137,7 @@ const createZeroPaymentOrder = async ({
             paymentMethod: quote.paymentMethod,
             // Nothing was collected online on this path.
             paymentStatus: isCodOrder ? "pending" : "paid",
+            metaPurchaseEligibleAt: new Date(),
             deliveryChargePaid: !isCodOrder,
             deliveryChargeAmount: 0,
             codAmount: isCodOrder ? quote.totalAmount : 0,
