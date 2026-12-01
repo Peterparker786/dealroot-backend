@@ -9,6 +9,7 @@ const {
   computeOrderRevenueValue,
   extractCatalogItemId,
   getMetaCapiConfig,
+  isEligibleMetaPurchaseOrder,
   normalizePhoneForMeta,
   retryPendingMetaPurchases,
   sanitizeTrackingInput,
@@ -258,6 +259,10 @@ test("sendPurchaseConversionForOrder deduplicates across retries and concurrent 
 
   const order = {
     _id: "ord_123",
+    metaPurchaseEligibleAt: new Date(),
+    orderStatus: "placed",
+    paymentMethod: "razorpay",
+    paymentStatus: "paid",
     orderNumber: "DR-999",
     totalAmount: 207,
     items: [{ product: "prod_1", price: 198, quantity: 1 }],
@@ -299,6 +304,10 @@ test("two-phase lease recovers from process crash and releases claim on permanen
   const staleTimestamp = new Date(Date.now() - CLAIM_LEASE_MS - 10000);
   const storedOrder = {
     _id: "ord_crash_1",
+    metaPurchaseEligibleAt: new Date(),
+    orderStatus: "placed",
+    paymentMethod: "razorpay",
+    paymentStatus: "paid",
     orderNumber: "DR-CRASH-1",
     totalAmount: 207,
     items: [{ product: "prod_1", price: 198, quantity: 1 }],
@@ -471,4 +480,17 @@ test("sanitizeTrackingInput strips localhost IP and non-http URLs safely", () =>
   assert.equal(clean.clientIpAddress, undefined);
   assert.equal(clean.clientUserAgent, "TestAgent/1.0");
   assert.equal(sha256Normalized("  "), null);
+});
+
+
+test("CAPI eligibility excludes historical and unconfirmed orders", () => {
+  const order = { metaPurchaseEligibleAt: new Date(), orderStatus: "placed", paymentMethod: "razorpay", paymentStatus: "paid" };
+  assert.equal(isEligibleMetaPurchaseOrder(order), true);
+  assert.equal(isEligibleMetaPurchaseOrder({...order, metaPurchaseEligibleAt: null}), false);
+  assert.equal(isEligibleMetaPurchaseOrder({...order, paymentStatus: "failed"}), false);
+  assert.equal(isEligibleMetaPurchaseOrder({...order, orderStatus: "cancelled"}), false);
+  assert.equal(isEligibleMetaPurchaseOrder({...order, orderStatus: "not_delivered"}), false);
+  assert.equal(isEligibleMetaPurchaseOrder({...order, paymentMethod: "cod", paymentStatus: "pending", deliveryFee: 49}), false);
+  assert.equal(isEligibleMetaPurchaseOrder({...order, paymentMethod: "cod", paymentStatus: "pending", deliveryFee: 0}), true);
+  assert.equal(isEligibleMetaPurchaseOrder({...order, paymentMethod: "cod", paymentStatus: "partially_paid", deliveryFee: 49}), true);
 });
