@@ -1322,6 +1322,7 @@ referralOwnerCredited: { type: Boolean, default: false },
     refundId: { type: String, default: "", trim: true },
     refundedAt: { type: Date, default: null },
     // Meta Conversions API deduplication & crash-recovery fields.
+    metaPurchaseEligibleAt: { type: Date, default: null },
     metaPurchaseEventId: { type: String, default: "", trim: true },
     metaPurchaseClaimedAt: { type: Date, default: null },
     metaPurchaseSentAt: { type: Date, default: null },
@@ -1502,6 +1503,7 @@ const userSchema = new mongoose.Schema(
       index: true,
     },
     passwordHash: { type: String, required: true, select: false },
+    loginOtpEnabled: { type: Boolean, default: false },
     resetOTP: { type: String, default: "" },
     otpExpiry: { type: Date, default: null },
     phone: { type: String, default: "", trim: true },
@@ -2901,6 +2903,7 @@ codAmount: currentPaymentSession.codAmount,
             razorpayPaymentId: payment.id,
             razorpaySignature,
             paymentCapturedAt: new Date(),
+            metaPurchaseEligibleAt: new Date(),
           },
         ],
         { session: databaseSession }
@@ -3145,6 +3148,7 @@ const createZeroPaymentOrder = async ({
             paymentMethod: quote.paymentMethod,
             // Nothing was collected online on this path.
             paymentStatus: isCodOrder ? "pending" : "paid",
+            metaPurchaseEligibleAt: new Date(),
             deliveryChargePaid: !isCodOrder,
             deliveryChargeAmount: 0,
             codAmount: isCodOrder ? quote.totalAmount : 0,
@@ -3577,6 +3581,7 @@ app.post("/api/auth/login-otp/verify", loginOtpVerifyLimiter, async (req, res) =
           name: "Customer",
           email,
           passwordHash: await bcrypt.hash(crypto.randomBytes(32).toString("hex"), 12),
+          loginOtpEnabled: true,
         });
         created = true;
       } catch (error) {
@@ -3585,6 +3590,9 @@ app.post("/api/auth/login-otp/verify", loginOtpVerifyLimiter, async (req, res) =
         if (!user) throw error;
       }
     }
+    // Do not automatically link a password account whose email was never verified.
+    // Existing users retain password sign-in; enrollment requires a separate secure flow.
+    if (!user.loginOtpEnabled) return res.status(409).json({ success: false, code: "PASSWORD_REQUIRED", message: "This account uses a password. Sign in with your password or reset it." });
     if (!user.referralCode) {
       try {
         const referralCode = await generateReferralCode(user);
@@ -3903,6 +3911,8 @@ app.post("/api/auth/verify-email-change", requireUser, async (req, res) => {
     }
 
     user.email = user.pendingEmail;
+    // This legacy flow verifies the old email, not ownership of the new email.
+    user.loginOtpEnabled = false;
     user.pendingEmail = "";
     user.changeOTP = "";
     user.otpExpiry = null;
@@ -5910,6 +5920,25 @@ app.delete("/api/admin/sales-entries/:id", requireAdmin, async (req, res) => {
 
 // AI Business Centre v1: admin-only aggregate business data. No autonomous writes.
 const startBusinessAgentScheduler = require("./utils/businessAgent").mountBusinessAgent({ app, requireAdmin, Order, Product });
+
+// Read-only aggregate tracking health, with no token, customer identity or fake events.
+app.get("/api/admin/purchase-tracking", requireAdmin, async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  try {
+    const config = getMetaCapiConfig();
+    const since = new Date(Date.now() - 7 * 86400000);
+    const base = { metaPurchaseEligibleAt: { $gte: since, $lte: new Date() } };
+    const [queued, acknowledged, attemptedNotAcknowledged, awaitingAttempt] = await Promise.all([
+      Order.countDocuments(base).maxTimeMS(10000),
+      Order.countDocuments({ ...base, metaPurchaseSentAt: { $type: "date" } }).maxTimeMS(10000),
+      Order.countDocuments({ ...base, metaPurchaseSentAt: null, metaPurchaseAttempts: { $gt: 0 } }).maxTimeMS(10000),
+      Order.countDocuments({ ...base, metaPurchaseSentAt: null, metaPurchaseAttempts: 0 }).maxTimeMS(10000)
+    ]);
+    return res.json({ success: true, since, configured: config.enabled, testMode: Boolean(config.testEventCode), queued, acknowledged, attemptedNotAcknowledged, awaitingAttempt });
+  } catch (e) {
+    return res.status(500).json({ success: false, message: "Tracking diagnostics unavailable" });
+  }
+});
 
 app.get("/api/admin/business-centre", requireAdmin, async (req, res) => {
   res.set("Cache-Control", "no-store");
