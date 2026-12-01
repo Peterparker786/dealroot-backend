@@ -5909,6 +5909,8 @@ app.delete("/api/admin/sales-entries/:id", requireAdmin, async (req, res) => {
 // Admin-only: Sales statistics endpoint
 
 // AI Business Centre v1: admin-only aggregate business data. No autonomous writes.
+const startBusinessAgentScheduler = require("./utils/businessAgent").mountBusinessAgent({ app, requireAdmin, Order, Product });
+
 app.get("/api/admin/business-centre", requireAdmin, async (req, res) => {
   res.set("Cache-Control", "no-store");
   try {
@@ -10621,6 +10623,7 @@ const startServer = async () => {
     startNewProductEmailScheduler();
     startDropshipSyncScheduler();
     startMetaCapiRecoveryScheduler();
+    startBusinessAgentScheduler();
 
     try {
       const count = await Category.countDocuments();
