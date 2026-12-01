@@ -410,6 +410,22 @@ test("formatPublicCoupons exposes DEAL80 safely without leaking PII or inactive/
         perUserUsage: [{ email: "buyer@example.com", count: 1 }],
       },
       {
+        _id: "c5",
+        code: "ANU100",
+        discountType: "percentage",
+        discountValue: 100,
+        active: true,
+        minimumOrder: 0,
+      },
+      {
+        _id: "c6",
+        code: "COLLAB100",
+        discountType: "flat",
+        discountValue: 100,
+        active: true,
+        minimumOrder: 0,
+      },
+      {
         _id: "c4",
         code: "EXPIRED",
         active: true,
@@ -421,6 +437,9 @@ test("formatPublicCoupons exposes DEAL80 safely without leaking PII or inactive/
   );
 
   assert.equal(list.length, 1);
+  assert.equal(list[0].code, "DEAL80");
+  // Active, unassigned storewide codes stay hidden too — only DEAL80 is public.
+  assert.equal(list.some((c) => ["ANU100", "COLLAB100"].includes(c.code)), false);
   assert.deepEqual(list[0], {
     _id: "c1",
     code: "DEAL80",

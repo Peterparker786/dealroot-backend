@@ -1,7 +1,12 @@
 /**
  * Maps active Coupon documents into safe public offer objects for Cart/Checkout
  * without leaking per-user usage emails or assigned referral emails.
+ *
+ * Only DEAL80 is ever shown as a public offer. Every other coupon — private,
+ * assigned, staff-only and any future code — stays out of this list while
+ * still working when a customer types it into the checkout coupon box.
  */
+const PUBLIC_COUPON_CODES = ["DEAL80"];
 const couponAllowedPaymentModes = (coupon) => {
   const configured = Array.isArray(coupon?.paymentModes)
     ? coupon.paymentModes.map((mode) => String(mode).toLowerCase())
@@ -16,6 +21,8 @@ const formatPublicCoupons = (coupons = [], customerEmail = "", now = new Date())
   return (Array.isArray(coupons) ? coupons : [])
     .filter((coupon) => {
       if (!coupon || coupon.active === false) return false;
+      const code = String(coupon.code || "").trim().toUpperCase();
+      if (!PUBLIC_COUPON_CODES.includes(code)) return false;
       if (coupon.expiryDate && new Date(coupon.expiryDate) <= now) return false;
       if (String(coupon.assignedUserEmail || "").trim()) return false;
 
@@ -41,4 +48,5 @@ const formatPublicCoupons = (coupons = [], customerEmail = "", now = new Date())
 module.exports = {
   couponAllowedPaymentModes,
   formatPublicCoupons,
+  PUBLIC_COUPON_CODES,
 };
