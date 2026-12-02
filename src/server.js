@@ -9385,6 +9385,16 @@ const cartRecoveryMinOrder = Number(process.env.CART_RECOVERY_MIN_ORDER || 499);
 const cartRecoveryMaxDiscount = Number(process.env.CART_RECOVERY_MAX_DISCOUNT || 150);
 const cartRecoveryValidHours = Number(process.env.CART_RECOVERY_VALID_HOURS || 24);
 
+// ===================== MARKETING EMAIL KILL SWITCH =====================
+// Brevo's sending quota is shared by every outgoing message, so bulk/marketing
+// mail (new-arrival newsletters, abandoned-cart nudges) is OFF by default and
+// only runs when MARKETING_EMAILS_ENABLED=true is set explicitly. Transactional
+// mail — OTP, order confirmation, status, payment, refund, wallet, admin alerts
+// — never goes through this gate.
+const marketingEmailsEnabled = () =>
+  String(process.env.MARKETING_EMAILS_ENABLED || "").trim().toLowerCase() ===
+  "true";
+
 
 // Save a logged-in user's cart snapshot so we can recover it later. Sending an
 // empty items array (or an empty cart after checkout) clears the snapshot.
@@ -9608,6 +9618,9 @@ async function cleanupExpiredRecoveryCoupons() {
 async function runCartRecoveryScan() {
   await cleanupExpiredRecoveryCoupons();
 
+  // Marketing mail is disabled by default to protect the Brevo quota.
+  if (!marketingEmailsEnabled()) return 0;
+
   try {
     const cutoff = new Date(Date.now() - cartRecoveryHours * 3600 * 1000);
 
@@ -9673,6 +9686,15 @@ async function runCartRecoveryScan() {
 
 // Run the scan on demand (admin button / curl).
 app.post("/api/admin/cart-recovery/run", requireAdmin, async (req, res) => {
+  if (!marketingEmailsEnabled()) {
+    return res.json({
+      success: true,
+      disabled: true,
+      message:
+        "Marketing emails are disabled — set MARKETING_EMAILS_ENABLED=true to re-enable cart recovery mail",
+    });
+  }
+
   try {
     const sent = await runCartRecoveryScan();
     res.json({
@@ -9712,6 +9734,12 @@ let newProductEmailError = null;
 let lastNewProductEmailFailures = [];
 
 async function sendNewProductEmails({ windowHours } = {}) {
+  // Bulk campaign — blocked unless marketing mail is explicitly enabled.
+  if (!marketingEmailsEnabled()) {
+    console.log("New product email: disabled — skipped");
+    return 0;
+  }
+
   // A one-off manual campaign can widen the window without changing what the
   // daily scheduler does (otherwise the same products would be re-sent daily).
   const hours = windowHours || newArrivalWindowHours;
@@ -9943,6 +9971,15 @@ async function runNewProductEmailJob(options = {}) {
 // Admin endpoint: manually trigger new product email.
 // Responds immediately — the actual sending happens in the background.
 app.post("/api/admin/new-product-email/run", requireAdmin, async (req, res) => {
+  if (!marketingEmailsEnabled()) {
+    return res.json({
+      success: true,
+      disabled: true,
+      message:
+        "Marketing emails are disabled — set MARKETING_EMAILS_ENABLED=true to send the new-arrivals newsletter",
+    });
+  }
+
   if (newProductEmailRunning) {
     return res.json({
       success: true,
@@ -9973,6 +10010,7 @@ app.post("/api/admin/new-product-email/run", requireAdmin, async (req, res) => {
 app.get("/api/admin/new-product-email/status", requireAdmin, async (req, res) => {
   res.json({
     success: true,
+    enabled: marketingEmailsEnabled(),
     lastSent: lastNewProductEmailSent,
     lastCount: lastNewProductEmailCount,
     running: newProductEmailRunning,
@@ -9987,6 +10025,13 @@ app.get("/api/admin/new-product-email/status", requireAdmin, async (req, res) =>
 
 // Auto-send every 24 hours.
 function startNewProductEmailScheduler() {
+  if (!marketingEmailsEnabled()) {
+    console.log(
+      "New product email scheduler skipped — marketing emails are disabled"
+    );
+    return;
+  }
+
   // Run once after 5 minutes of server start (don't spam on cold start).
   setTimeout(() => {
     sendNewProductEmails().catch(() => {});
