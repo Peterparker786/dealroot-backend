@@ -17,7 +17,12 @@ const {
   sendPurchaseConversionForOrder,
   sha256Normalized,
 } = require("../src/utils/metaCapi");
-const { formatPublicCoupons } = require("../src/utils/publicCoupons");
+const {
+  calculateAutoCashback,
+  DEFAULT_PUBLIC_COUPONS,
+  ensureDefaultPublicCoupons,
+  formatPublicCoupons,
+} = require("../src/utils/publicCoupons");
 
 const sha256 = (val) =>
   crypto.createHash("sha256").update(String(val), "utf8").digest("hex");
@@ -460,6 +465,85 @@ test("formatPublicCoupons exposes DEAL80 safely without leaking PII or inactive/
   });
   assert.equal("perUserUsage" in list[0], false);
   assert.equal("assignedUserEmail" in list[0], false);
+});
+
+test("formatPublicCoupons exposes permanent SAVE5 while keeping CART5 recovery codes hidden", () => {
+  const list = formatPublicCoupons([
+    {
+      _id: "s5",
+      code: "SAVE5",
+      discountType: "percentage",
+      discountValue: 5,
+      minimumOrder: 499,
+      maximumDiscount: 150,
+      paymentModes: ["prepaid"],
+      expiryDate: null,
+      active: true,
+    },
+    {
+      _id: "rec1",
+      code: "CART5-53614F",
+      discountType: "percentage",
+      discountValue: 5,
+      minimumOrder: 499,
+      maximumDiscount: 150,
+      paymentModes: ["cod", "prepaid"],
+      active: true,
+    },
+  ]);
+
+  assert.equal(list.length, 1);
+  assert.deepEqual(list[0], {
+    _id: "s5",
+    code: "SAVE5",
+    discountType: "percentage",
+    discountValue: 5,
+    minimumOrder: 499,
+    maximumDiscount: 150,
+    paymentModes: ["prepaid"],
+  });
+});
+
+test("ensureDefaultPublicCoupons seeds SAVE5 once and ignores existing or concurrent duplicates", async () => {
+  const store = [];
+  const CouponModel = {
+    findOne: async ({ code }) => store.find((c) => c.code === code) || null,
+    create: async (doc) => {
+      store.push(doc);
+      return doc;
+    },
+  };
+
+  const firstRun = await ensureDefaultPublicCoupons(CouponModel);
+  assert.equal(firstRun.length, DEFAULT_PUBLIC_COUPONS.length);
+  assert.equal(store[0].code, "SAVE5");
+  assert.equal(store[0].discountValue, 5);
+  assert.equal(store[0].minimumOrder, 499);
+  assert.equal(store[0].maximumDiscount, 150);
+  assert.deepEqual(store[0].paymentModes, ["prepaid"]);
+  assert.equal(store[0].expiryDate, null);
+
+  const secondRun = await ensureDefaultPublicCoupons(CouponModel);
+  assert.equal(secondRun.length, 0);
+  assert.equal(store.length, 1);
+
+  const racingModel = {
+    findOne: async () => null,
+    create: async () => {
+      const err = new Error("duplicate");
+      err.code = 11000;
+      throw err;
+    },
+  };
+  const raceRun = await ensureDefaultPublicCoupons(racingModel);
+  assert.deepEqual(raceRun, []);
+});
+
+test("calculateAutoCashback applies 5% at ₹500+ and 0 below ₹500", () => {
+  assert.equal(calculateAutoCashback(0), 0);
+  assert.equal(calculateAutoCashback(499), 0);
+  assert.equal(calculateAutoCashback(500), 25);
+  assert.equal(calculateAutoCashback(510), 26);
 });
 
 test("sanitizeTrackingInput strips localhost IP and non-http URLs safely", () => {

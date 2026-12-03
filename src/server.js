@@ -32,7 +32,11 @@ const {
   sanitizeTrackingInput,
   sendPurchaseConversionForOrder,
 } = require("./utils/metaCapi");
-const { formatPublicCoupons } = require("./utils/publicCoupons");
+const {
+  calculateAutoCashback,
+  ensureDefaultPublicCoupons,
+  formatPublicCoupons,
+} = require("./utils/publicCoupons");
 
 // Escapes user-provided text before it is placed inside HTML emails.
 const xmlEscape = (value) =>
@@ -2168,9 +2172,8 @@ const validateDeliveryCustomer = (customer) => {
 const normaliseCouponCode = (couponCode) =>
   String(couponCode || "").trim().toUpperCase();
 
-// Cashback that needs no coupon: carts from ₹500 up earn 5% of the subtotal,
-// credited to the wallet after delivery exactly like coupon cashback.
-const AUTO_CASHBACK_MIN_SUBTOTAL = 500;
+// Cashback that needs no coupon: carts from ₹500 up earn 5% of the subtotal
+// via calculateAutoCashback(), credited to the wallet after delivery.
 
 // Personal-referral program: the code OWNER earns this share of every
 // delivered order's subtotal (excluding delivery/COD fee) as wallet cashback.
@@ -2311,13 +2314,11 @@ const resolveCouponForOrder = async (
     }
   }
 
-  // Without a coupon, every cart of this value still earns the automatic
+  // Without a coupon, every cart of ₹500+ still earns the automatic 5%
   // cashback. Coupon orders deliberately keep whatever the admin configured
   // for that coupon instead of stacking on top of it.
-  if (!normalizedCoupon && subtotal >= AUTO_CASHBACK_MIN_SUBTOTAL) {
-    discountAmount = Math.round(
-      (subtotal * AUTO_CASHBACK_PERCENT) / 100
-    );
+  if (!normalizedCoupon) {
+    discountAmount = calculateAutoCashback(subtotal);
   }
 
   return {
@@ -4707,6 +4708,84 @@ app.post("/api/reviews", requireUser, async (req, res) => {
 // ===========================
 
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
+const GEMINI_MODEL = "gemini-2.5-flash";
+
+// ===========================
+// AI PROVIDER DIAGNOSTICS
+// ===========================
+// Reports, from the server itself, which country its outbound traffic appears
+// to come from and how the Gemini API answers a minimal request. This is how
+// we tell apart the two causes of "User location is not supported" (server
+// region vs. project/billing) without shell access on the host.
+app.get("/api/ai/provider-status", async (req, res) => {
+  const result = {
+    success: true,
+    geminiKeySet: Boolean(GEMINI_API_KEY),
+    egress: null,
+    gemini: null,
+  };
+
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
+
+    const ipResponse = await fetch("https://ipinfo.io/json", {
+      signal: controller.signal,
+    });
+
+    clearTimeout(timer);
+
+    const ipData = await ipResponse.json();
+
+    result.egress = {
+      ip: ipData.ip || "",
+      country: ipData.country || "",
+      region: ipData.region || "",
+      city: ipData.city || "",
+      org: ipData.org || "",
+    };
+  } catch (error) {
+    result.egress = { error: error.message };
+  }
+
+  if (GEMINI_API_KEY) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 20000);
+
+      const geminiResponse = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": GEMINI_API_KEY,
+          },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: "Reply with the single word: ok" }] }],
+            generationConfig: { maxOutputTokens: 16 },
+          }),
+          signal: controller.signal,
+        }
+      );
+
+      clearTimeout(timer);
+
+      const body = await geminiResponse.text();
+
+      result.gemini = {
+        status: geminiResponse.status,
+        ok: geminiResponse.ok,
+        reply: body.slice(0, 400),
+      };
+    } catch (error) {
+      result.gemini = { error: error.message };
+    }
+  }
+
+  res.set("Cache-Control", "no-store");
+  res.json(result);
+});
 
 // Extract product info (specs + highlights) from a product screenshot
 // using Google Gemini vision. Returns structured JSON.
@@ -4715,7 +4794,7 @@ const extractProductFromScreenshot = async (
   mimeType,
   contextText = ""
 ) => {
-  const model = "gemini-2.5-flash";
+  const model = GEMINI_MODEL;
   const prompt = `
 You are a product data extraction assistant for an e-commerce store.
 Look at this product image (from Amazon, Flipkart, Myntra or any store)
@@ -10691,6 +10770,9 @@ const startServer = async () => {
     await LoginOtp.init();
     console.log("MongoDB connected");
 
+    await ensureDefaultPublicCoupons(Coupon).catch((err) =>
+      console.error("Default public coupon seed failed:", err.message)
+    );
     backfillReferralCodes();
     normalizeWholeRupeePrices();
     startCartRecoveryScheduler();

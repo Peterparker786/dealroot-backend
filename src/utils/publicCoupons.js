@@ -2,11 +2,57 @@
  * Maps active Coupon documents into safe public offer objects for Cart/Checkout
  * without leaking per-user usage emails or assigned referral emails.
  *
- * Only DEAL80 is ever shown as a public offer. Every other coupon — private,
- * assigned, staff-only and any future code — stays out of this list while
- * still working when a customer types it into the checkout coupon box.
+ * Only DEAL80 and SAVE5 are ever shown as public offers. Every other coupon —
+ * private, assigned, staff-only, recovery and any future code — stays out of
+ * this list while still working when a customer types it into the checkout
+ * coupon box.
  */
-const PUBLIC_COUPON_CODES = ["DEAL80"];
+const PUBLIC_COUPON_CODES = ["DEAL80", "SAVE5"];
+
+const AUTO_CASHBACK_MIN_SUBTOTAL = 500;
+const AUTO_CASHBACK_PERCENT = 5;
+
+const calculateAutoCashback = (subtotal) => {
+  const amount = Number(subtotal) || 0;
+  if (amount < AUTO_CASHBACK_MIN_SUBTOTAL) return 0;
+  return Math.round((amount * AUTO_CASHBACK_PERCENT) / 100);
+};
+
+// Permanent public promo coupons ensured to exist in MongoDB on boot so
+// checkout always shows them unless the admin explicitly disables/edits them.
+const DEFAULT_PUBLIC_COUPONS = [
+  {
+    code: "SAVE5",
+    discountType: "percentage",
+    discountValue: 5,
+    minimumOrder: 499,
+    maximumDiscount: 150,
+    paymentModes: ["prepaid"],
+    expiryDate: null,
+    active: true,
+    assignedUserEmail: "",
+    referralBonus: 0,
+    maxUses: null,
+  },
+];
+
+const ensureDefaultPublicCoupons = async (CouponModel) => {
+  if (!CouponModel) return [];
+
+  const created = [];
+  for (const defaults of DEFAULT_PUBLIC_COUPONS) {
+    const existing = await CouponModel.findOne({ code: defaults.code });
+    if (existing) continue;
+
+    try {
+      const doc = await CouponModel.create(defaults);
+      created.push(doc);
+    } catch (err) {
+      if (err?.code !== 11000) throw err;
+    }
+  }
+  return created;
+};
 const couponAllowedPaymentModes = (coupon) => {
   const configured = Array.isArray(coupon?.paymentModes)
     ? coupon.paymentModes.map((mode) => String(mode).toLowerCase())
@@ -46,7 +92,12 @@ const formatPublicCoupons = (coupons = [], customerEmail = "", now = new Date())
 };
 
 module.exports = {
-  couponAllowedPaymentModes,
-  formatPublicCoupons,
+  AUTO_CASHBACK_MIN_SUBTOTAL,
+  AUTO_CASHBACK_PERCENT,
+  DEFAULT_PUBLIC_COUPONS,
   PUBLIC_COUPON_CODES,
+  calculateAutoCashback,
+  couponAllowedPaymentModes,
+  ensureDefaultPublicCoupons,
+  formatPublicCoupons,
 };
