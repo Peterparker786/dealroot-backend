@@ -4718,7 +4718,8 @@ const VISION_FALLBACK_API_KEY = process.env.VISION_FALLBACK_API_KEY || "";
 const VISION_FALLBACK_BASE_URL = (
   process.env.VISION_FALLBACK_BASE_URL || "https://api.z.ai/api/paas/v4"
 ).replace(/\/+$/, "");
-const VISION_FALLBACK_MODEL = process.env.VISION_FALLBACK_MODEL || "glm-4.5v";
+const VISION_FALLBACK_MODEL =
+  process.env.VISION_FALLBACK_MODEL || "glm-5.3-flashx";
 // auto = Gemini first then fallback, gemini = Gemini only, fallback = fallback only
 const VISION_PROVIDER = String(process.env.VISION_PROVIDER || "auto").toLowerCase();
 
@@ -4964,7 +4965,6 @@ const requestFallbackExtractionText = async (prompt, imageBuffer, mimeType) => {
         ],
         temperature: 0.2,
         max_tokens: 2048,
-        response_format: { type: "json_object" },
       }),
       signal: controller.signal,
     });
