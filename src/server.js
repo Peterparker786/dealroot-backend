@@ -4710,6 +4710,37 @@ app.post("/api/reviews", requireUser, async (req, res) => {
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
 const GEMINI_MODEL = "gemini-2.5-flash";
 
+// Backup vision provider: any OpenAI-compatible chat-completions API (Z.ai/GLM,
+// OpenAI, Groq, OpenRouter ...). Google rejects some cloud/datacenter IP ranges
+// with "User location is not supported", a 400 we cannot fix from our side, so
+// the extraction falls back to this provider when that happens.
+const VISION_FALLBACK_API_KEY = process.env.VISION_FALLBACK_API_KEY || "";
+const VISION_FALLBACK_BASE_URL = (
+  process.env.VISION_FALLBACK_BASE_URL || "https://api.z.ai/api/paas/v4"
+).replace(/\/+$/, "");
+const VISION_FALLBACK_MODEL = process.env.VISION_FALLBACK_MODEL || "glm-4.5v";
+// auto = Gemini first then fallback, gemini = Gemini only, fallback = fallback only
+const VISION_PROVIDER = String(process.env.VISION_PROVIDER || "auto").toLowerCase();
+
+const visionFallbackConfigured = () => Boolean(VISION_FALLBACK_API_KEY);
+
+const visionProviderOrder = () => {
+  if (VISION_PROVIDER === "fallback") {
+    return visionFallbackConfigured() ? ["fallback"] : [];
+  }
+
+  if (VISION_PROVIDER === "gemini") {
+    return GEMINI_API_KEY ? ["gemini"] : [];
+  }
+
+  const order = [];
+
+  if (GEMINI_API_KEY) order.push("gemini");
+  if (visionFallbackConfigured()) order.push("fallback");
+
+  return order;
+};
+
 // ===========================
 // AI PROVIDER DIAGNOSTICS
 // ===========================
@@ -4748,6 +4779,9 @@ app.get("/api/ai/provider-status", async (req, res) => {
     result.egress = { error: error.message };
   }
 
+  result.providerOrder = visionProviderOrder();
+  result.fallbackConfigured = visionFallbackConfigured();
+
   if (GEMINI_API_KEY) {
     try {
       const controller = new AbortController();
@@ -4783,49 +4817,56 @@ app.get("/api/ai/provider-status", async (req, res) => {
     }
   }
 
+  if (visionFallbackConfigured()) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 20000);
+
+      const fallbackResponse = await fetch(
+        `${VISION_FALLBACK_BASE_URL}/chat/completions`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${VISION_FALLBACK_API_KEY}`,
+          },
+          body: JSON.stringify({
+            model: VISION_FALLBACK_MODEL,
+            messages: [
+              { role: "user", content: "Reply with the single word: ok" },
+            ],
+            max_tokens: 16,
+          }),
+          signal: controller.signal,
+        }
+      );
+
+      clearTimeout(timer);
+
+      const body = await fallbackResponse.text();
+
+      result.fallback = {
+        model: VISION_FALLBACK_MODEL,
+        status: fallbackResponse.status,
+        ok: fallbackResponse.ok,
+        reply: body.slice(0, 400),
+      };
+    } catch (error) {
+      result.fallback = { error: error.message };
+    }
+  }
+
   res.set("Cache-Control", "no-store");
   res.json(result);
 });
 
-// Extract product info (specs + highlights) from a product screenshot
-// using Google Gemini vision. Returns structured JSON.
-const extractProductFromScreenshot = async (
-  imageBuffer,
-  mimeType,
-  contextText = ""
-) => {
-  const model = GEMINI_MODEL;
-  const prompt = `
-You are a product data extraction assistant for an e-commerce store.
-Look at this product image (from Amazon, Flipkart, Myntra or any store)
-and extract the product details into strict JSON with this EXACT shape:
-
-{
-  "brand": "string",
-  "title": "string",
-  "price": 0,
-  "mrp": 0,
-  "description": "string",
-  "specifications": [ { "label": "string", "value": "string" } ],
-  "highlights": [ "string" ]
-}
-
-${
-    contextText
-      ? `Known context about this product (use it to fill brand/title/specs even if the image is a packshot):\n${contextText}\n\n`
-      : ""
+// Sends the prompt + image to Gemini and returns the raw JSON text it replied
+// with. Throws on any HTTP/network failure so the caller can try the next
+// configured provider.
+const requestGeminiExtractionText = async (prompt, imageBuffer, mimeType) => {
+  if (!GEMINI_API_KEY) {
+    throw new Error("GEMINI_API_KEY is not set");
   }
-Rules:
-- specifications: key-value pairs like { "label": "Hair Type", "value": "All" },
-  { "label": "Scent", "value": "Rosemary Oil Shots" }, { "label": "Liquid Volume", "value": "48 Millilitres" },
-  { "label": "Brand", "value": "..." }, { "label": "Number of Items", "value": "8" },
-  { "label": "Net Quantity", "value": "..." }, { "label": "Item Form", "value": "Oil" }.
-  Extract as many real labels/values as visible. Skip unknown ones.
-- highlights: short bullet phrases like "Improves blood circulation to the scalp",
-  "Deeply nourishes the scalp", "Strengthens hair follicles reducing breakage" (max 8).
-- price/mrp: numeric values only (strip currency symbols). Use 0 when unknown.
-- Return ONLY valid JSON. No markdown, no extra text.
-`;
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 45000);
@@ -4834,7 +4875,7 @@ Rules:
 
   try {
     response = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+      `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`,
       {
         method: "POST",
         headers: {
@@ -4875,12 +4916,154 @@ Rules:
 
   if (!response.ok) {
     const errorText = await response.text();
-    throw new Error(`Gemini API error (${response.status}): ${errorText.slice(0, 300)}`);
+    throw new Error(
+      `Gemini API error (${response.status}): ${errorText.slice(0, 300)}`
+    );
   }
 
   const data = await response.json();
-  const text =
-    data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
+  return data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
+};
+
+// Same extraction through an OpenAI-compatible chat-completions endpoint, with
+// the screenshot sent as a data URL.
+const requestFallbackExtractionText = async (prompt, imageBuffer, mimeType) => {
+  if (!VISION_FALLBACK_API_KEY) {
+    throw new Error("VISION_FALLBACK_API_KEY is not set");
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 45000);
+
+  let response;
+
+  try {
+    response = await fetch(`${VISION_FALLBACK_BASE_URL}/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${VISION_FALLBACK_API_KEY}`,
+      },
+      body: JSON.stringify({
+        model: VISION_FALLBACK_MODEL,
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: prompt },
+              {
+                type: "image_url",
+                image_url: {
+                  url: `data:${mimeType || "image/jpeg"};base64,${imageBuffer.toString(
+                    "base64"
+                  )}`,
+                },
+              },
+            ],
+          },
+        ],
+        temperature: 0.2,
+        max_tokens: 2048,
+        response_format: { type: "json_object" },
+      }),
+      signal: controller.signal,
+    });
+  } catch (fetchError) {
+    if (fetchError.name === "AbortError") {
+      throw new Error("AI request timed out. Please try again.");
+    }
+    throw fetchError;
+  } finally {
+    clearTimeout(timeout);
+  }
+
+  if (!response.ok) {
+    const errorText = await response.text();
+    throw new Error(
+      `Backup AI API error (${response.status}): ${errorText.slice(0, 300)}`
+    );
+  }
+
+  const data = await response.json();
+  const content = data?.choices?.[0]?.message?.content;
+
+  if (Array.isArray(content)) {
+    return content.map((part) => part?.text || "").join("");
+  }
+
+  return content || "";
+};
+
+// Extract product info (specs + highlights) from a product screenshot.
+// Gemini is tried first, then the configured OpenAI-compatible fallback.
+const extractProductFromScreenshot = async (
+  imageBuffer,
+  mimeType,
+  contextText = ""
+) => {
+  const prompt = `
+You are a product data extraction assistant for an e-commerce store.
+Look at this product image (from Amazon, Flipkart, Myntra or any store)
+and extract the product details into strict JSON with this EXACT shape:
+
+{
+  "brand": "string",
+  "title": "string",
+  "price": 0,
+  "mrp": 0,
+  "description": "string",
+  "specifications": [ { "label": "string", "value": "string" } ],
+  "highlights": [ "string" ]
+}
+
+${
+    contextText
+      ? `Known context about this product (use it to fill brand/title/specs even if the image is a packshot):\n${contextText}\n\n`
+      : ""
+  }
+Rules:
+- specifications: key-value pairs like { "label": "Hair Type", "value": "All" },
+  { "label": "Scent", "value": "Rosemary Oil Shots" }, { "label": "Liquid Volume", "value": "48 Millilitres" },
+  { "label": "Brand", "value": "..." }, { "label": "Number of Items", "value": "8" },
+  { "label": "Net Quantity", "value": "..." }, { "label": "Item Form", "value": "Oil" }.
+  Extract as many real labels/values as visible. Skip unknown ones.
+- highlights: short bullet phrases like "Improves blood circulation to the scalp",
+  "Deeply nourishes the scalp", "Strengthens hair follicles reducing breakage" (max 8).
+- price/mrp: numeric values only (strip currency symbols). Use 0 when unknown.
+- Return ONLY valid JSON. No markdown, no extra text.
+`;
+
+  const providers = visionProviderOrder();
+
+  if (providers.length === 0) {
+    throw new Error(
+      "AI extraction is not configured on this server. Add GEMINI_API_KEY or VISION_FALLBACK_API_KEY to the backend environment, then restart."
+    );
+  }
+
+  const failures = [];
+  let text = "";
+
+  for (const provider of providers) {
+    const label = provider === "gemini" ? "Gemini" : "Backup vision model";
+
+    try {
+      text =
+        provider === "gemini"
+          ? await requestGeminiExtractionText(prompt, imageBuffer, mimeType)
+          : await requestFallbackExtractionText(prompt, imageBuffer, mimeType);
+      break;
+    } catch (error) {
+      console.error(`${label} extraction failed:`, error.message);
+      failures.push(`${label}: ${error.message}`);
+    }
+  }
+
+  if (!text) {
+    throw new Error(
+      failures.join(" | ").slice(0, 400) || "Could not extract product info"
+    );
+  }
 
   // Strip markdown fences if present, then parse JSON
   const cleaned = text
@@ -5196,11 +5379,11 @@ app.post(
   upload.single("image"),
   async (req, res) => {
     try {
-      if (!GEMINI_API_KEY) {
+      if (visionProviderOrder().length === 0) {
         return res.status(503).json({
           success: false,
           message:
-            "GEMINI_API_KEY is not set in the backend .env file. Get a free key at https://aistudio.google.com/apikey and add it, then restart the backend.",
+            "No AI vision provider is configured. Add GEMINI_API_KEY or VISION_FALLBACK_API_KEY to the backend environment, then restart.",
         });
       }
 
@@ -5245,11 +5428,11 @@ app.post(
   requireAdmin,
   async (req, res) => {
     try {
-      if (!GEMINI_API_KEY) {
+      if (visionProviderOrder().length === 0) {
         return res.status(503).json({
           success: false,
           message:
-            "GEMINI_API_KEY is not set in the backend .env file. Get a free key at https://aistudio.google.com/apikey and add it, then restart the backend.",
+            "No AI vision provider is configured. Add GEMINI_API_KEY or VISION_FALLBACK_API_KEY to the backend environment, then restart.",
         });
       }
 
