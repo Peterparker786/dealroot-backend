@@ -1322,6 +1322,20 @@ referralOwnerCredited: { type: Boolean, default: false },
     cancelledAt: { type: Date, default: null },
     // Admin-pasted tracking URL so customers can track their shipment.
     trackingLink: { type: String, default: "", trim: true },
+    // Courier + AWB power the live tracking timeline on the storefront, so the
+    // customer sees every scan on our own page instead of leaving the site.
+    courier: {
+      type: String,
+      enum: ["", "delhivery", "bluedart", "other"],
+      default: "",
+      set: (value) => String(value || "").trim().toLowerCase(),
+    },
+    awb: {
+      type: String,
+      default: "",
+      trim: true,
+      set: (value) => String(value || "").trim().toUpperCase(),
+    },
     // Auto-refund tracking fields (populated when Razorpay refund is initiated).
     refundId: { type: String, default: "", trim: true },
     refundedAt: { type: Date, default: null },
@@ -4228,6 +4242,143 @@ app.put("/api/auth/me", requireUser, async (req, res) => {
   }
 });
 
+// ─── Live courier tracking ────────────────────────────────────────────────
+// Delhivery's Track API returns every scan for a waybill. We call it from the
+// server (token never reaches the browser), cache each AWB for 10 minutes to
+// stay far below the 750 requests / 5 minutes limit, and hand the storefront a
+// small normalised object so the timeline renders identically for every order.
+const DELHIVERY_TRACK_URL = "https://track.delhivery.com/api/v1/packages/json/";
+const SHIPMENT_CACHE_TTL_MS = 10 * 60 * 1000;
+const shipmentCache = new Map();
+
+const toIsoDate = (value) => {
+  if (!value) return "";
+  const date = value instanceof Date ? value : new Date(value);
+  return Number.isNaN(date.getTime()) ? "" : date.toISOString();
+};
+
+const normalizeDelhiveryShipment = (awb, shipment) => {
+  if (!shipment || typeof shipment !== "object") return null;
+
+  const scans = (Array.isArray(shipment.Scans) ? shipment.Scans : [])
+    .map((scan) => {
+      const detail = scan?.ScanDetail || scan?.ScanDetail?.ScanDetail || {};
+      const at = toIsoDate(
+        scan?.ScanDate ||
+          scan?.["SL Date"] ||
+          scan?.StatusDateTime ||
+          detail?.ScanDateTime
+      );
+      const text = String(
+        detail?.Scan || detail?.Instructions || scan?.Scan || ""
+      ).trim();
+
+      if (!at && !text) return null;
+
+      return {
+        at,
+        text,
+        city: String(scan?.City || scan?.Location || "").trim(),
+      };
+    })
+    .filter(Boolean)
+    // Oldest first, matching the order status timeline on the same page.
+    .sort((a, b) => new Date(a.at || 0) - new Date(b.at || 0));
+
+  const expectedRaw =
+    shipment.ExpectedDeliveryDate ||
+    shipment["Expected Delivery Date"] ||
+    shipment.EstimatedDeliveryDate ||
+    "";
+
+  return {
+    courier: "delhivery",
+    awb,
+    status: String(shipment.Status || shipment.StatusType || "").trim(),
+    statusAt: toIsoDate(shipment.StatusDateTime),
+    expectedDelivery: String(expectedRaw || "").trim().slice(0, 10),
+    origin: String(shipment.Origin || "").trim(),
+    destination: String(shipment.Destination || "").trim(),
+    scans,
+  };
+};
+
+const fetchDelhiveryShipment = async (awb) => {
+  const token = String(process.env.DELHIVERY_API_TOKEN || "").trim();
+  const cleanAwb = String(awb || "").trim();
+
+  if (!token || !cleanAwb) return null;
+
+  const cached = shipmentCache.get(cleanAwb);
+  if (cached && Date.now() - cached.at < SHIPMENT_CACHE_TTL_MS) {
+    return cached.shipment;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+
+  try {
+    const response = await fetch(
+      `${DELHIVERY_TRACK_URL}?waybill=${encodeURIComponent(cleanAwb)}`,
+      {
+        headers: {
+          Authorization: `Token ${token}`,
+          Accept: "application/json",
+        },
+        signal: controller.signal,
+      }
+    );
+
+    if (!response.ok) {
+      console.warn(
+        `Delhivery tracking failed for ${cleanAwb}: HTTP ${response.status}`
+      );
+      return cached?.shipment || null;
+    }
+
+    const data = await response.json();
+    const rawShipment = data?.ShipmentData?.[0]?.Shipment;
+    const shipment = normalizeDelhiveryShipment(cleanAwb, rawShipment);
+
+    if (!shipment) return cached?.shipment || null;
+
+    if (shipmentCache.size > 500) shipmentCache.clear();
+    shipmentCache.set(cleanAwb, { at: Date.now(), shipment });
+    return shipment;
+  } catch (error) {
+    console.warn(`Delhivery tracking error for ${cleanAwb}: ${error.message}`);
+    return cached?.shipment || null;
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+// Attach live courier scans to an order (or a list of orders) for the customer
+// pages. Failures leave the order untouched, so a missing token or a courier
+// outage just means the tracking link stays as the fallback.
+const attachShipmentTracking = async (orders) => {
+  const list = Array.isArray(orders) ? orders : [orders];
+
+  return Promise.all(
+    list.map(async (order) => {
+      const courier = String(order?.courier || "").toLowerCase();
+      const awb = String(order?.awb || "").trim();
+
+      if (!order || courier !== "delhivery" || !awb) return order;
+
+      const shipment = await fetchDelhiveryShipment(awb);
+
+      if (!shipment) return order;
+
+      const plain =
+        typeof order.toObject === "function" ? order.toObject() : { ...order };
+
+      plain.shipment = shipment;
+      return plain;
+    })
+  );
+};
+
 app.get("/api/auth/orders", requireUser, async (req, res) => {
   try {
     const account = await User.findById(req.user.userId)
@@ -4263,7 +4414,9 @@ app.get("/api/auth/orders", requireUser, async (req, res) => {
       .collation({ locale: "en", strength: 2 })
       .sort({ createdAt: -1 });
 
-    res.json({ success: true, count: orders.length, orders });
+    const withTracking = await attachShipmentTracking(orders);
+
+    res.json({ success: true, count: withTracking.length, orders: withTracking });
   } catch (error) {
     console.error("Customer orders could not be loaded:", error.message);
     res
@@ -4435,7 +4588,9 @@ app.post("/api/orders/track", async (req, res) => {
       });
     }
 
-    res.json({ success: true, count: orders.length, orders });
+    const withTracking = await attachShipmentTracking(orders);
+
+    res.json({ success: true, count: withTracking.length, orders: withTracking });
   } catch (error) {
     console.error("Track order failed:", error.message);
     res.status(500).json({
@@ -9476,24 +9631,64 @@ app.patch("/api/orders/:id/delivery-cost", requireAdmin, async (req, res) => {
   }
 });
 
-// Admin: set a tracking link for an order so the customer can track their shipment.
+// Admin: set the tracking link and/or the courier AWB for an order. The AWB is
+// what lets the storefront show live Delhivery scans without the customer
+// leaving the site; the link stays as a fallback for other couriers.
 app.patch("/api/orders/:id/tracking", requireAdmin, async (req, res) => {
   try {
-    const { trackingLink } = req.body;
-    const url = String(trackingLink || "").trim();
+    const body = req.body || {};
+    const updates = {};
 
-    if (url && !/^https?:\/\//i.test(url)) {
+    if (Object.prototype.hasOwnProperty.call(body, "trackingLink")) {
+      const url = String(body.trackingLink || "").trim();
+
+      if (url && !/^https?:\/\//i.test(url)) {
+        return res.status(400).json({
+          success: false,
+          message: "Tracking link must be a valid URL",
+        });
+      }
+
+      updates.trackingLink = url;
+    }
+
+    if (Object.prototype.hasOwnProperty.call(body, "awb")) {
+      const awb = String(body.awb || "")
+        .replace(/[^A-Za-z0-9]/g, "")
+        .toUpperCase();
+      const requestedCourier = String(body.courier || "delhivery")
+        .trim()
+        .toLowerCase();
+      const courier = ["delhivery", "bluedart", "other"].includes(
+        requestedCourier
+      )
+        ? requestedCourier
+        : "delhivery";
+
+      if (awb && (awb.length < 6 || awb.length > 20)) {
+        return res.status(400).json({
+          success: false,
+          message: "Enter a valid AWB / waybill number",
+        });
+      }
+
+      updates.awb = awb;
+      updates.courier = awb ? courier : "";
+      // A changed AWB means the cached scans belong to the old parcel.
+      if (awb) shipmentCache.delete(awb);
+    }
+
+    if (Object.keys(updates).length === 0) {
       return res.status(400).json({
         success: false,
-        message: "Tracking link must be a valid URL",
+        message: "Nothing to update",
       });
     }
 
-    const order = await Order.findByIdAndUpdate(
-      req.params.id,
-      { trackingLink: url },
-      { new: true, runValidators: true }
-    );
+    const order = await Order.findByIdAndUpdate(req.params.id, updates, {
+      new: true,
+      runValidators: true,
+    });
 
     if (!order) {
       return res.status(404).json({
@@ -9502,15 +9697,19 @@ app.patch("/api/orders/:id/tracking", requireAdmin, async (req, res) => {
       });
     }
 
-    res.json({
-      success: true,
-      message: url ? "Tracking link updated" : "Tracking link removed",
-      order,
-    });
+    const message = updates.awb
+      ? "AWB saved — live tracking is on for this order"
+      : Object.prototype.hasOwnProperty.call(updates, "awb")
+      ? "AWB removed"
+      : updates.trackingLink
+      ? "Tracking link updated"
+      : "Tracking link removed";
+
+    res.json({ success: true, message, order });
   } catch {
     res.status(400).json({
       success: false,
-      message: "Could not update tracking link",
+      message: "Could not update tracking details",
     });
   }
 });
