@@ -4724,7 +4724,10 @@ app.post("/api/orders/track", trackOrderLimiter, async (req, res) => {
       .replace(/\D/g, "")
       .slice(-10);
 
-    if (!orderId && !email) {
+    // The Order ID is always required. An email-only lookup used to dump every
+    // order of that address (delivery name, phone, address), so a leaked email
+    // was enough to read a stranger's history. The ID is the second secret now.
+    if (!orderId) {
       return res.status(400).json({
         success: false,
         message:
@@ -4732,18 +4735,11 @@ app.post("/api/orders/track", trackOrderLimiter, async (req, res) => {
       });
     }
 
-    if (orderId && !phone && !email) {
+    if (!phone && !email) {
       return res.status(400).json({
         success: false,
         message:
           "Please enter the mobile number or email used at checkout along with your Order ID",
-      });
-    }
-
-    if (!orderId && phone) {
-      return res.status(400).json({
-        success: false,
-        message: "Please enter your Order ID along with your mobile number",
       });
     }
 
@@ -4761,36 +4757,6 @@ app.post("/api/orders/track", trackOrderLimiter, async (req, res) => {
       const emailMatches = Boolean(email) && orderEmail === email;
 
       if (order && (phoneMatches || emailMatches)) orders.push(order);
-    }
-
-    if (email && !orderId) {
-      const emailMatches = await Order.find({
-        "customer.email": email,
-      })
-        .collation({ locale: "en", strength: 2 })
-        .sort({ createdAt: -1 });
-
-      for (const order of emailMatches) {
-        if (!orders.some((o) => String(o._id) === String(order._id))) {
-          orders.push(order);
-        }
-      }
-
-      // Older orders may not store the email on the customer record —
-      // also match orders placed by a registered account with this email.
-      const account = await User.findOne({ email }).select("_id");
-
-      if (account) {
-        const accountOrders = await Order.find({
-          user: account._id,
-        }).sort({ createdAt: -1 });
-
-        for (const order of accountOrders) {
-          if (!orders.some((o) => String(o._id) === String(order._id))) {
-            orders.push(order);
-          }
-        }
-      }
     }
 
     if (orders.length === 0) {
