@@ -4353,6 +4353,128 @@ const fetchDelhiveryShipment = async (awb) => {
   }
 };
 
+// Ship24 is the fallback: one API for Delhivery, Blue Dart and most other
+// couriers, so the storefront still gets scans when a direct courier API token
+// is not available (Delhivery needs a verified business account).
+const SHIP24_TRACK_URL = "https://api.ship24.com/public/v1/trackers/track";
+const SHIP24_STATUS_LABELS = {
+  info_received: "Shipment info received",
+  in_transit: "In transit",
+  out_for_delivery: "Out for delivery",
+  failed_attempt: "Delivery attempted",
+  available_for_pickup: "Available for pickup",
+  delivered: "Delivered",
+  exception: "Shipment exception",
+  pending: "Awaiting courier update",
+};
+const ship24Cache = new Map();
+const SHIP24_CACHE_TTL_MS = 15 * 60 * 1000;
+
+const ship24StatusLabel = (milestone, fallback) => {
+  const key = String(milestone || "").trim().toLowerCase();
+  return SHIP24_STATUS_LABELS[key] || String(fallback || "").trim();
+};
+
+const normalizeShip24Tracking = (awb, tracking) => {
+  if (!tracking || typeof tracking !== "object") return null;
+
+  const shipment = tracking.shipment || {};
+  const events = Array.isArray(tracking.events) ? tracking.events : [];
+  const delivery = shipment.delivery || {};
+  const estimated =
+    typeof delivery.estimatedDeliveryDate === "string"
+      ? delivery.estimatedDeliveryDate
+      : delivery.courierEstimatedDeliveryDate?.from || "";
+
+  const scans = events
+    .map((event) => {
+      const at = toIsoDate(event?.occurrenceDatetime);
+      const text = ship24StatusLabel(event?.statusMilestone, event?.status);
+
+      if (!at && !text) return null;
+
+      return { at, text, city: String(event?.location || "").trim() };
+    })
+    .filter(Boolean)
+    .sort((a, b) => new Date(a.at || 0) - new Date(b.at || 0));
+
+  const latest = events[0] || {};
+
+  return {
+    courier: "ship24",
+    awb,
+    status: ship24StatusLabel(shipment.statusMilestone, latest.status),
+    statusAt: toIsoDate(shipment.statusUpdateDate || latest.occurrenceDatetime),
+    expectedDelivery: String(estimated || "").trim().slice(0, 10),
+    origin: String(shipment.originCountryCode || "").trim(),
+    destination: String(shipment.destinationCountryCode || "").trim(),
+    scans,
+  };
+};
+
+const fetchShip24Shipment = async (awb) => {
+  const apiKey = String(process.env.SHIP24_API_KEY || "").trim();
+  const cleanAwb = String(awb || "").trim();
+
+  if (!apiKey || !cleanAwb) return null;
+
+  const cached = ship24Cache.get(cleanAwb);
+  if (cached && Date.now() - cached.at < SHIP24_CACHE_TTL_MS) {
+    return cached.shipment;
+  }
+
+  // Ship24 fetches from the courier synchronously on the first call, which can
+  // take up to a minute; we wait 20s and fall back gracefully instead of
+  // hanging the customer's tracking page.
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 20000);
+
+  try {
+    const response = await fetch(SHIP24_TRACK_URL, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify({ trackingNumber: cleanAwb, destinationCountry: "IN" }),
+      signal: controller.signal,
+    });
+
+    if (!response.ok) {
+      console.warn(
+        `Ship24 tracking failed for ${cleanAwb}: HTTP ${response.status}`
+      );
+      return cached?.shipment || null;
+    }
+
+    const data = await response.json();
+    const tracking = data?.data?.trackings?.[0];
+    const shipment = normalizeShip24Tracking(cleanAwb, tracking);
+
+    if (!shipment) return cached?.shipment || null;
+
+    if (ship24Cache.size > 500) ship24Cache.clear();
+    ship24Cache.set(cleanAwb, { at: Date.now(), shipment });
+    return shipment;
+  } catch (error) {
+    console.warn(`Ship24 tracking error for ${cleanAwb}: ${error.message}`);
+    return cached?.shipment || null;
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+// Direct courier API first (free), Ship24 as the fallback for every courier.
+const fetchShipmentForOrder = async (courier, awb) => {
+  if (String(courier || "").toLowerCase() === "delhivery") {
+    const direct = await fetchDelhiveryShipment(awb);
+    if (direct) return direct;
+  }
+
+  return fetchShip24Shipment(awb);
+};
+
 // Attach live courier scans to an order (or a list of orders) for the customer
 // pages. Failures leave the order untouched, so a missing token or a courier
 // outage just means the tracking link stays as the fallback.
@@ -4364,9 +4486,9 @@ const attachShipmentTracking = async (orders) => {
       const courier = String(order?.courier || "").toLowerCase();
       const awb = String(order?.awb || "").trim();
 
-      if (!order || courier !== "delhivery" || !awb) return order;
+      if (!order || !awb) return order;
 
-      const shipment = await fetchDelhiveryShipment(awb);
+      const shipment = await fetchShipmentForOrder(courier, awb);
 
       if (!shipment) return order;
 
@@ -9695,6 +9817,12 @@ app.patch("/api/orders/:id/tracking", requireAdmin, async (req, res) => {
         success: false,
         message: "Order not found",
       });
+    }
+
+    // Warm the tracking cache in the background so the customer's first view
+    // of this order already has scans (Ship24 can take up to a minute).
+    if (order.awb) {
+      fetchShipmentForOrder(order.courier, order.awb).catch(() => {});
     }
 
     const message = updates.awb
