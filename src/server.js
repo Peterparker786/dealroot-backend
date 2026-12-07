@@ -895,6 +895,33 @@ const paymentLimiter = rateLimit({
   },
 });
 
+// Order tracking is public (order number + phone/email), so it must not become
+// an enumeration oracle: 30 lookups per IP per 10 minutes is plenty for a real
+// customer and far too slow for guessing order numbers.
+const trackOrderLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  limit: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: "Too many tracking lookups. Please try again in a few minutes.",
+  },
+});
+
+// Password reset hands out a 6-digit OTP; without a cap an attacker could walk
+// the whole keyspace. 10 tries per 15 minutes per IP is enough for a customer.
+const passwordResetLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: "Too many password reset attempts. Please try again after 15 minutes.",
+  },
+});
+
 const allowedCategories = [
   "Skincare",
   "Makeup",
@@ -1900,7 +1927,11 @@ app.get("/api/categories", async (req, res) => {
   }
 });
 
-app.post("/api/categories", async (req, res) => {
+// `requireAdmin` is declared further down: resolve it per request so the route
+// registration doesn't touch it in the temporal dead zone at startup.
+const adminOnly = (req, res, next) => requireAdmin(req, res, next);
+
+app.post("/api/categories", adminOnly, async (req, res) => {
   try {
     const name = String(req.body.name || "").trim();
 
@@ -1930,7 +1961,7 @@ app.post("/api/categories", async (req, res) => {
   }
 });
 
-app.delete("/api/categories/:name", async (req, res) => {
+app.delete("/api/categories/:name", adminOnly, async (req, res) => {
   try {
     const name = String(req.params.name || "").trim();
 
@@ -1975,6 +2006,42 @@ city: user.city,
   referredByCode: user.referredByCode || "",
   instagram: user.instagram || "",
 });
+
+// Customer-facing order shape. The order document also holds internal
+// bookkeeping — courier cost (our margin), referral payout wiring, Razorpay
+// ids/signature and Meta dedupe state — none of which a customer may read.
+const ORDER_PRIVATE_FIELDS = [
+  "user",
+  "deliveryCost",
+  "razorpayOrderId",
+  "razorpayPaymentId",
+  "razorpaySignature",
+  "refundId",
+  "referralOwnerUser",
+  "referralOwnerEmail",
+  "referralShareAmount",
+  "referralBonus",
+  "referralOwnerCredited",
+  "cashbackCredited",
+  "stockRestored",
+  "metaPurchaseEligibleAt",
+  "metaPurchaseEventId",
+  "metaPurchaseClaimedAt",
+  "metaPurchaseSentAt",
+  "metaPurchaseAttempts",
+  "metaPurchaseLastError",
+];
+
+const publicOrder = (order) => {
+  const doc =
+    order && typeof order.toObject === "function"
+      ? order.toObject()
+      : { ...(order || {}) };
+
+  ORDER_PRIVATE_FIELDS.forEach((key) => delete doc[key]);
+
+  return doc;
+};
 
 // Instagram is stored as a plain handle (no @, no URL) so the storefront and
 // the admin panel can always build https://instagram.com/<handle> from it.
@@ -3680,7 +3747,7 @@ app.post("/api/auth/login", customerAuthLimiter, async (req, res) => {
     res.status(500).json({ success: false, message: "Could not log in" });
   }
 });
-app.post("/api/auth/forgot-password", async (req, res) => {
+app.post("/api/auth/forgot-password", passwordResetLimiter, async (req, res) => {
   try {
     const email = String(req.body?.email || "").trim().toLowerCase();
 
@@ -3700,9 +3767,8 @@ app.post("/api/auth/forgot-password", async (req, res) => {
       });
     }
 
-    const otp = Math.floor(
-      100000 + Math.random() * 900000
-    ).toString();
+    // crypto.randomInt keeps the reset code unpredictable (Math.random is not).
+    const otp = String(crypto.randomInt(100000, 1000000));
 
     user.resetOTP = otp;
     user.otpExpiry = Date.now() + 10 * 60 * 1000;
@@ -3727,7 +3793,7 @@ app.post("/api/auth/forgot-password", async (req, res) => {
   }
 });
 
-app.post("/api/auth/verify-otp", async (req, res) => {
+app.post("/api/auth/verify-otp", passwordResetLimiter, async (req, res) => {
   try {
     const email = String(req.body?.email || "").trim().toLowerCase();
     const otp = String(req.body?.otp || "").trim();
@@ -3777,7 +3843,7 @@ app.post("/api/auth/verify-otp", async (req, res) => {
   }
 });
 
-app.post("/api/auth/reset-password", async (req, res) => {
+app.post("/api/auth/reset-password", passwordResetLimiter, async (req, res) => {
   try {
     const email = String(req.body?.email || "").trim().toLowerCase();
     const otp = String(req.body?.otp || "").trim();
@@ -4562,8 +4628,9 @@ app.get("/api/auth/orders", requireUser, async (req, res) => {
       .sort({ createdAt: -1 });
 
     const withTracking = await attachShipmentTracking(orders);
+    const safeOrders = withTracking.map(publicOrder);
 
-    res.json({ success: true, count: withTracking.length, orders: withTracking });
+    res.json({ success: true, count: safeOrders.length, orders: safeOrders });
   } catch (error) {
     console.error("Customer orders could not be loaded:", error.message);
     res
@@ -4649,7 +4716,7 @@ app.get("/api/pincode/:code", async (req, res) => {
 // the mobile number (or email) used at checkout, so a guessed Order ID alone
 // doesn't expose someone else's address. Email-only lookup stays supported
 // for customers who reach this from an old link.
-app.post("/api/orders/track", async (req, res) => {
+app.post("/api/orders/track", trackOrderLimiter, async (req, res) => {
   try {
     const orderId = String(req.body?.orderId || "").trim().toUpperCase();
     const email = String(req.body?.email || "").trim().toLowerCase();
@@ -4736,8 +4803,9 @@ app.post("/api/orders/track", async (req, res) => {
     }
 
     const withTracking = await attachShipmentTracking(orders);
+    const safeOrders = withTracking.map(publicOrder);
 
-    res.json({ success: true, count: withTracking.length, orders: withTracking });
+    res.json({ success: true, count: safeOrders.length, orders: safeOrders });
   } catch (error) {
     console.error("Track order failed:", error.message);
     res.status(500).json({
@@ -4795,9 +4863,13 @@ app.get("/api/products", async (req, res) => {
     }
 
     if (search) {
+      // Escape the term so a crafted search like "(((((" can't turn into a
+      // catastrophic-backtracking regex and stall the API.
+      const searchTerm = String(search).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
       filter.$or = ["title", "brand", "category"].map((key) => ({
         [key]: {
-          $regex: String(search),
+          $regex: searchTerm,
           $options: "i",
         },
       }));
