@@ -1991,6 +1991,54 @@ const readBearerToken = (req) =>
     ? req.headers.authorization.slice(7)
     : "";
 
+// The customer session lives in an httpOnly cookie, so page JavaScript (and any
+// XSS payload injected into it) cannot read the token. The Bearer path stays
+// for API clients and for the same tab right after login.
+const USER_SESSION_COOKIE = "dealroot_session";
+const USER_SESSION_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const cookieIsSecure = String(clientUrl).startsWith("https");
+
+const parseCookies = (req) => {
+  const header = String(req.headers.cookie || "");
+  const jar = {};
+
+  header.split(";").forEach((part) => {
+    const separator = part.indexOf("=");
+    if (separator < 1) return;
+
+    const key = part.slice(0, separator).trim();
+    try {
+      jar[key] = decodeURIComponent(part.slice(separator + 1).trim());
+    } catch {
+      jar[key] = part.slice(separator + 1).trim();
+    }
+  });
+
+  return jar;
+};
+
+// Cookie first: it is the session the browser actually owns, so a stale Bearer
+// value left over in page state can never override it.
+const readUserToken = (req) =>
+  parseCookies(req)[USER_SESSION_COOKIE] || readBearerToken(req);
+
+const setUserSessionCookie = (res, token) =>
+  res.cookie(USER_SESSION_COOKIE, token, {
+    httpOnly: true,
+    secure: cookieIsSecure,
+    sameSite: "lax",
+    path: "/",
+    maxAge: USER_SESSION_MAX_AGE_MS,
+  });
+
+const clearUserSessionCookie = (res) =>
+  res.clearCookie(USER_SESSION_COOKIE, {
+    httpOnly: true,
+    secure: cookieIsSecure,
+    sameSite: "lax",
+    path: "/",
+  });
+
 const publicUser = (user) => ({
   id: user._id,
   name: user.name,
@@ -2082,7 +2130,7 @@ const requireAdmin = (req, res, next) => {
 
 const requireUser = (req, res, next) => {
   try {
-    const payload = jwt.verify(readBearerToken(req), jwtSecret);
+    const payload = jwt.verify(readUserToken(req), jwtSecret);
 
     if (payload.role !== "user" || !payload.userId) {
       throw new Error("Invalid role");
@@ -2099,7 +2147,7 @@ const requireUser = (req, res, next) => {
 };
 
 const optionalUser = (req, _res, next) => {
-  const token = readBearerToken(req);
+  const token = readUserToken(req);
 
   if (token) {
     try {
@@ -3683,6 +3731,8 @@ app.post("/api/auth/login-otp/verify", loginOtpVerifyLimiter, async (req, res) =
       } catch { /* Referral backfill can recover; never block a verified login. */ }
     }
     const token = jwt.sign({ role: "user", userId: user._id }, jwtSecret, { expiresIn: "7d" });
+    setUserSessionCookie(res, token);
+
     return res.json({ success: true, token, user: publicUser(user), created });
   } catch {
     return res.status(500).json({ success: false, message: "Could not sign in. Request a new code and try again." });
@@ -3722,6 +3772,8 @@ app.post("/api/auth/signup", customerAuthLimiter, async (req, res) => {
 
     const token = jwt.sign({ role: "user", userId: user._id }, jwtSecret, { expiresIn: "7d" });
 
+    setUserSessionCookie(res, token);
+
     res.status(201).json({ success: true, token, user: publicUser(user) });
   } catch (error) {
     if (error?.code === 11000) {
@@ -3742,11 +3794,19 @@ app.post("/api/auth/login", customerAuthLimiter, async (req, res) => {
     }
 
     const token = jwt.sign({ role: "user", userId: user._id }, jwtSecret, { expiresIn: "7d" });
+    setUserSessionCookie(res, token);
+
     res.json({ success: true, token, user: publicUser(user) });
   } catch {
     res.status(500).json({ success: false, message: "Could not log in" });
   }
 });
+
+app.post("/api/auth/logout", (req, res) => {
+  clearUserSessionCookie(res);
+  res.json({ success: true });
+});
+
 app.post("/api/auth/forgot-password", passwordResetLimiter, async (req, res) => {
   try {
     const email = String(req.body?.email || "").trim().toLowerCase();
