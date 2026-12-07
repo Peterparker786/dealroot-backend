@@ -4356,7 +4356,20 @@ const fetchDelhiveryShipment = async (awb) => {
 // Ship24 is the fallback: one API for Delhivery, Blue Dart and most other
 // couriers, so the storefront still gets scans when a direct courier API token
 // is not available (Delhivery needs a verified business account).
-const SHIP24_TRACK_URL = "https://api.ship24.com/public/v1/trackers/track";
+// Ship24 sells two products on different endpoints: per-shipment
+// (/trackers/track) and cheaper per-call (/tracking/search) with a free tier.
+// We try the per-shipment one first, then the per-call one, so whichever plan
+// the seller subscribed to works without a code change.
+const SHIP24_ENDPOINTS = [
+  {
+    url: "https://api.ship24.com/public/v1/trackers/track",
+    body: (awb) => ({ trackingNumber: awb, destinationCountry: "IN" }),
+  },
+  {
+    url: "https://api.ship24.com/public/v1/tracking/search",
+    body: (awb) => ({ trackingNumber: awb, destinationCountryCode: "IN" }),
+  },
+];
 const SHIP24_STATUS_LABELS = {
   info_received: "Shipment info received",
   in_transit: "In transit",
@@ -4368,7 +4381,8 @@ const SHIP24_STATUS_LABELS = {
   pending: "Awaiting courier update",
 };
 const ship24Cache = new Map();
-const SHIP24_CACHE_TTL_MS = 15 * 60 * 1000;
+// Per-call plans charge every request, so keep results for half an hour.
+const SHIP24_CACHE_TTL_MS = 30 * 60 * 1000;
 
 const ship24StatusLabel = (milestone, fallback) => {
   const key = String(milestone || "").trim().toLowerCase();
@@ -4430,33 +4444,44 @@ const fetchShip24Shipment = async (awb) => {
   const timer = setTimeout(() => controller.abort(), 20000);
 
   try {
-    const response = await fetch(SHIP24_TRACK_URL, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-        Accept: "application/json",
-      },
-      body: JSON.stringify({ trackingNumber: cleanAwb, destinationCountry: "IN" }),
-      signal: controller.signal,
-    });
+    let lastStatus = 0;
 
-    if (!response.ok) {
-      console.warn(
-        `Ship24 tracking failed for ${cleanAwb}: HTTP ${response.status}`
-      );
-      return cached?.shipment || null;
+    for (const endpoint of SHIP24_ENDPOINTS) {
+      const response = await fetch(endpoint.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify(endpoint.body(cleanAwb)),
+        signal: controller.signal,
+      });
+
+      lastStatus = response.status;
+
+      // A key is scoped to one product: a plan mismatch answers 401/403 here,
+      // so try the other endpoint before giving up.
+      if (!response.ok) {
+        if ([401, 402, 403, 404].includes(response.status)) continue;
+        break;
+      }
+
+      const data = await response.json();
+      const tracking = data?.data?.trackings?.[0];
+      const shipment = normalizeShip24Tracking(cleanAwb, tracking);
+
+      if (!shipment) return cached?.shipment || null;
+
+      if (ship24Cache.size > 500) ship24Cache.clear();
+      ship24Cache.set(cleanAwb, { at: Date.now(), shipment });
+      return shipment;
     }
 
-    const data = await response.json();
-    const tracking = data?.data?.trackings?.[0];
-    const shipment = normalizeShip24Tracking(cleanAwb, tracking);
-
-    if (!shipment) return cached?.shipment || null;
-
-    if (ship24Cache.size > 500) ship24Cache.clear();
-    ship24Cache.set(cleanAwb, { at: Date.now(), shipment });
-    return shipment;
+    console.warn(
+      `Ship24 tracking failed for ${cleanAwb}: HTTP ${lastStatus || "no response"}`
+    );
+    return cached?.shipment || null;
   } catch (error) {
     console.warn(`Ship24 tracking error for ${cleanAwb}: ${error.message}`);
     return cached?.shipment || null;
