@@ -1520,6 +1520,13 @@ amountInPaise: { type: Number, required: true, min: 1 },
       default: "",
       trim: true,
     },
+    // Last time the recovery sweep asked Razorpay about this session. Keeps an
+    // abandoned checkout from being re-checked on every sweep.
+    paymentReconciledAt: {
+      type: Date,
+      default: null,
+      index: true,
+    },
     metaTracking: {
       fbp: { type: String, default: "", trim: true },
       fbc: { type: String, default: "", trim: true },
@@ -11397,6 +11404,151 @@ const startMetaCapiRecoveryScheduler = () => {
   setInterval(runSweep, 30 * 60 * 1000).unref?.();
 };
 
+// A captured payment must never be lost. If the customer's browser never gets
+// back to us after paying (UPI app switch, network drop, phone locked), the
+// verify call never runs and — with no webhook configured — the money stays
+// with Razorpay while no order exists. This sweep asks Razorpay directly about
+// every unpaid session, then creates the missing order, or attaches the
+// payment to the matching order the admin already created by hand.
+const orderItemSignature = (items = []) =>
+  [...items]
+    .map((item) => `${String(item.product)}x${Number(item.quantity) || 0}`)
+    .sort()
+    .join("|");
+
+const recoverUnclaimedRazorpayPayments = async () => {
+  if (!razorpay) return;
+
+  const now = Date.now();
+  const sessions = await PaymentSession.find({
+    status: "created",
+    razorpayOrderId: { $nin: ["", null] },
+    createdAt: { $lte: new Date(now - 5 * 60 * 1000) },
+    $or: [
+      { paymentReconciledAt: null },
+      { paymentReconciledAt: { $lte: new Date(now - 60 * 60 * 1000) } },
+    ],
+  })
+    .sort({ paymentReconciledAt: 1, createdAt: 1 })
+    .limit(10);
+
+  for (const session of sessions) {
+    try {
+      const listed = await getRazorpay().orders.fetchPayments(
+        session.razorpayOrderId
+      );
+      const captured = (listed?.items || []).find(
+        (entry) =>
+          entry.status === "captured" &&
+          entry.captured === true &&
+          Number(entry.amount) === Number(session.amountInPaise)
+      );
+
+      if (!captured) {
+        await PaymentSession.updateOne(
+          { _id: session._id, status: "created" },
+          { $set: { paymentReconciledAt: new Date() } }
+        );
+        continue;
+      }
+
+      const payment = await getCapturedRazorpayPayment({
+        razorpayOrderId: session.razorpayOrderId,
+        razorpayPaymentId: captured.id,
+        amountInPaise: session.amountInPaise,
+        maxWaitMs: 1000,
+      });
+
+      // The admin may already have created this order by hand (the customer
+      // called when it didn't show up), so look for that order first instead of
+      // creating a duplicate. Same buyer, same total and same items only.
+      const signature = orderItemSignature(session.items);
+      const candidates = session.user
+        ? await Order.find({
+            user: session.user,
+            totalAmount: session.totalAmount,
+            razorpayPaymentId: "",
+            createdAt: {
+              $gte: new Date(
+                new Date(session.createdAt).getTime() - 10 * 60 * 1000
+              ),
+            },
+          }).sort({ createdAt: 1 })
+        : [];
+
+      const matchingOrder = candidates.find(
+        (order) => orderItemSignature(order.items) === signature
+      );
+
+      if (matchingOrder) {
+        const isCodOrder = matchingOrder.paymentMethod === "cod";
+        matchingOrder.razorpayOrderId = session.razorpayOrderId;
+        matchingOrder.razorpayPaymentId = payment.id;
+        matchingOrder.paymentCapturedAt = new Date();
+        matchingOrder.paymentStatus = isCodOrder ? "partially_paid" : "paid";
+
+        if (isCodOrder) {
+          matchingOrder.deliveryChargePaid = true;
+          matchingOrder.deliveryChargeAmount = session.payableNow;
+          matchingOrder.codAmount = session.codAmount;
+        }
+
+        await matchingOrder.save();
+
+        session.status = "paid";
+        session.razorpayPaymentId = payment.id;
+        session.order = matchingOrder._id;
+        session.paymentReconciledAt = new Date();
+        await session.save();
+
+        console.log(
+          `Recovered Razorpay payment ${payment.id} onto order ${matchingOrder.orderNumber}`
+        );
+        sendOrderEmails(matchingOrder).catch((error) =>
+          console.error("Recovered order email failed:", error.message)
+        );
+        continue;
+      }
+
+      const order = await finaliseRazorpayPayment({
+        paymentSessionRecord: session,
+        payment,
+        razorpaySignature: "",
+      });
+
+      await PaymentSession.updateOne(
+        { _id: session._id },
+        { $set: { paymentReconciledAt: new Date() } }
+      );
+
+      console.log(
+        `Recovered Razorpay payment ${payment.id} as order ${order?.orderNumber || session.orderNumber}`
+      );
+    } catch (error) {
+      await PaymentSession.updateOne(
+        { _id: session._id },
+        { $set: { paymentReconciledAt: new Date() } }
+      ).catch(() => {});
+      console.error(
+        `Razorpay payment recovery failed for session ${session._id}:`,
+        error.message
+      );
+    }
+  }
+};
+
+const startRazorpayRecoveryScheduler = () => {
+  if (!razorpay) return;
+
+  const runSweep = () =>
+    recoverUnclaimedRazorpayPayments().catch((error) =>
+      console.error("Razorpay recovery sweep failed:", error.message)
+    );
+
+  setTimeout(runSweep, 60 * 1000).unref?.();
+  setInterval(runSweep, 10 * 60 * 1000).unref?.();
+};
+
 const startServer = async () => {
   try {
     await mongoose.connect(process.env.MONGODB_URI);
@@ -11412,6 +11564,7 @@ const startServer = async () => {
     startNewProductEmailScheduler();
     startDropshipSyncScheduler();
     startMetaCapiRecoveryScheduler();
+    startRazorpayRecoveryScheduler();
     startBusinessAgentScheduler();
 
     try {
