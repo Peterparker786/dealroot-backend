@@ -11429,8 +11429,11 @@ const recoverUnclaimedRazorpayPayments = async () => {
       { paymentReconciledAt: { $lte: new Date(now - 60 * 60 * 1000) } },
     ],
   })
-    .sort({ paymentReconciledAt: 1, createdAt: 1 })
-    .limit(10);
+    // Newest first: a real captured payment is always recent, while old
+    // abandoned checkouts only need a slow catch-up. Sessions expire after 7
+    // days, so the backlog stays bounded.
+    .sort({ createdAt: -1 })
+    .limit(25);
 
   for (const session of sessions) {
     try {
