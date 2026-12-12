@@ -95,7 +95,9 @@ if (
 }
 
 async function brevoSendMail({ from, to, subject, html, text, replyTo, headers }) {
-  const key = process.env.BREVO_API_KEY;
+  // A key pasted into a dashboard often carries a trailing newline or space.
+  // Brevo rejects such a key with 401, so always send the trimmed value.
+  const key = String(process.env.BREVO_API_KEY || "").trim();
   if (!key) throw new Error("BREVO_API_KEY is not set");
   const https = require("https");
 
@@ -155,7 +157,7 @@ async function brevoSendMail({ from, to, subject, html, text, replyTo, headers }
 }
 
 function brevoVerify() {
-  const key = process.env.BREVO_API_KEY;
+  const key = String(process.env.BREVO_API_KEY || "").trim();
   if (!key) return Promise.reject(new Error("BREVO_API_KEY is not set"));
   const https = require("https");
   return new Promise((resolve, reject) => {
@@ -174,7 +176,11 @@ function brevoVerify() {
             else
               reject(
                 new Error(
-                  "Brevo API key rejected (HTTP " + res.statusCode + ")"
+                  "Brevo API key rejected (HTTP " +
+                    res.statusCode +
+                    ")" +
+                    // Brevo's own reason: "Key not found", "Unauthorized IP", …
+                    (d ? " — " + String(d).slice(0, 160) : "")
                 )
               );
           });
